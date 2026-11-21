@@ -40,8 +40,8 @@ Transport B (citera-connector plugin), rotate-key, and Google OAuth are later sl
 
 | ID | Specs | Route | Commit |
 | --- | --- | --- | --- |
-| T1 | S2 | inline | Prisma migration: `IntegrationStatus` gains `PENDING` |
-| T2 | S1 | inline | credentials encryption helper (AES-256-GCM, env key) + unit tests |
+| T1 | S2 | inline | `096fc2f` — Prisma migration: `IntegrationStatus` gains `PENDING` |
+| T2 | S1 | inline | `096fc2f` — credentials encryption helper (AES-256-GCM, env key) + unit tests |
 | T3 | S1, S2, S4, S6 | worker | integrations module: list/connect/test/disconnect + WP validation ping + tests |
 | T4 | S5, S6 | worker | settings publishing GET/PATCH with `meta.wpDefaults` + tests |
 | T5 | S1–S6 | inline | OpenAPI cross-check, HTTP smoke, work-unit commits |
@@ -55,3 +55,16 @@ Transport B (citera-connector plugin), rotate-key, and Google OAuth are later sl
 - L2: `Integration` already exists (`prisma/schema.prisma:238`) with `credentials Json?`,
   `meta Json?`, `@@unique([websiteId, kind])`; only the `PENDING` enum value is needed.
   No `IntegrationsModule` yet (`src/` has auth, common, websites).
+- L3 (T3 evidence, 2026-11-21): worker delivered list/connect/test/disconnect + WP validation
+  ping, 22/22 tests on real Postgres (5433), build green, contract table cross-checked 1:1
+  (GET list, POST connect/test, DELETE; connect responds list-row shape + same listed
+  normalised `url`; connector `apiKey` is stored PENDING and its test answers
+  `ok:false` without touching state). TDD: RED confirmed by missing-module failure, then
+  GREEN; 18 new service tests + 4 crypto tests.
+- L4 (R2 finding resolved, 2026-11-21): the shared `RolesGuard` answered 403
+  `insufficient_role` while the frozen contract (docs/api-contract.md:207) says
+  `forbidden_role`. Aligned the guard to the contract, pinned by
+  `test/roles-guard.e2e-spec.ts` (HTTP-level: an EDITOR PATCHing a site gets 403
+  `{ code: "forbidden_role" }`; note the global prefix lives in `main.ts`, so e2e apps must
+  call `setGlobalPrefix('api/v1')` or every route 404s before guards run). Differential
+  check vs the old guard: only the 403 message code changes, body shape and status identical.
