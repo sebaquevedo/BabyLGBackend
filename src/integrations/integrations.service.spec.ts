@@ -19,7 +19,7 @@ import { IntegrationKind, Role } from '../prisma/generated/client.js';
  * Every fixture is namespaced under an account whose name ends in `@test.citera.local` and is
  * removed in afterAll.
  */
-const TAG = '@test.citera.local';
+const TAG = '@int.test.citera.local';
 // 32 raw bytes hex-encoded, same shape the env var carries.
 const KEY = Buffer.alloc(32, 7).toString('hex');
 

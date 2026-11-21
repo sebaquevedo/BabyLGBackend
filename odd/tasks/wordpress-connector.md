@@ -57,14 +57,29 @@ Transport B (citera-connector plugin), rotate-key, and Google OAuth are later sl
   No `IntegrationsModule` yet (`src/` has auth, common, websites).
 - L3 (T3 evidence, 2026-11-21): worker delivered list/connect/test/disconnect + WP validation
   ping, 22/22 tests on real Postgres (5433), build green, contract table cross-checked 1:1
-  (GET list, POST connect/test, DELETE; connect responds list-row shape + same listed
-  normalised `url`; connector `apiKey` is stored PENDING and its test answers
-  `ok:false` without touching state). TDD: RED confirmed by missing-module failure, then
-  GREEN; 18 new service tests + 4 crypto tests.
+  (GET list, POST connect/test, DELETE; connect responds list-row shape + the normalised
+  `url`; connector `apiKey` is stored PENDING and its test answers `ok:false` without
+  touching state). TDD: RED confirmed by missing-module failure, then GREEN; 18 new service
+  tests + 4 crypto tests.
 - L4 (R2 finding resolved, 2026-11-21): the shared `RolesGuard` answered 403
   `insufficient_role` while the frozen contract (docs/api-contract.md:207) says
   `forbidden_role`. Aligned the guard to the contract, pinned by
   `test/roles-guard.e2e-spec.ts` (HTTP-level: an EDITOR PATCHing a site gets 403
-  `{ code: "forbidden_role" }`; note the global prefix lives in `main.ts`, so e2e apps must
-  call `setGlobalPrefix('api/v1')` or every route 404s before guards run). Differential
-  check vs the old guard: only the 403 message code changes, body shape and status identical.
+  `{ code: "forbidden_role" }`; the global prefix lives in `main.ts`, so e2e apps must call
+  `setGlobalPrefix('api/v1')` or every route 404s before guards run). Differential check vs
+  the old guard: only the 403 message code changes, body shape and status identical.
+- L4b (fixture isolation, 2026-11-21): shared test-email suffix `@test.citera.local` let
+  auth's afterAll wipe users another suite had just created (parallel-fixture race, FK
+  violations). Integrations suite TAG → `@int.test.citera.local`, publishing TAG →
+  `@pub.test.citera.local`; full suite 42/42 three consecutive runs, e2e config 2/2.
+- L4c (T4 evidence, 2026-11-21): worker delivered GET/PATCH `/settings/publishing` at HTTP
+  level (supertest + real guards + real Postgres): GET composes
+  `{ autoPublish, publishHour, timezone, connector: false, wpDefaults }` and never creates a
+  row; PATCH partial-merges `meta.wpDefaults` in one transaction; EDITOR PATCH → 403
+  `forbidden_role`; foreign site → 404 `website_not_found`; wrong shape → 400
+  `wp_defaults_invalid`; timezone → `timezone_invalid`; PATCH wpDefaults without an
+  Integration row → 400 `wordpress_not_connected` (new additive code, fine as an extension
+  of the frozen table).
+- L5 (deferred, connector mode): the connector (`apiKey`) transport stores PENDING and
+  its test answers `ok:false` with no state change — intentional placeholder until the
+  transport-B slice.
