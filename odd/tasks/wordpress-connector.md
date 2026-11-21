@@ -83,3 +83,15 @@ Transport B (citera-connector plugin), rotate-key, and Google OAuth are later sl
 - L5 (deferred, connector mode): the connector (`apiKey`) transport stores PENDING and
   its test answers `ok:false` with no state change — intentional placeholder until the
   transport-B slice.
+- L6 (T5 evidence, 2026-11-21): HTTP smoke against `dist/main.js` on :3999 with the real
+  Postgres and a generated key: empty list 200 `[]`; 400 `mode_invalid` / `url_invalid` /
+  `kind_invalid`; connect 201 `PENDING` with the URL normalised
+  (`https://WWW.SmokeKinesilk.cl/` → `smokekinesilk.cl`); list never exposes credentials;
+  dead-host test → 200 `{ ok:false }` and the row flips `ERROR`/`wp_unreachable` (no 500);
+  settings GET composes the 5-key object with `wpDefaults: null`; PATCH wpDefaults without
+  an Integration row → 400 `wordpress_not_connected` (also wins over the wrong-shape check
+  by validation order — fine); policy round-trip 200; unknown key rejected by the global
+  pipe; DELETE 204 → `DISCONNECTED` with creds+meta wiped; reconnect after disconnect →
+  `PENDING` again; foreign user sees 404 `website_not_found` on both surfaces (never 403);
+  role code covered at HTTP level by the e2e suite. OpenAPI lists all five new paths. Smoke
+  green end to end.
