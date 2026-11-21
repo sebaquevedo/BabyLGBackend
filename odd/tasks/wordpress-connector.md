@@ -95,3 +95,14 @@ Transport B (citera-connector plugin), rotate-key, and Google OAuth are later sl
   `PENDING` again; foreign user sees 404 `website_not_found` on both surfaces (never 403);
   role code covered at HTTP level by the e2e suite. OpenAPI lists all five new paths. Smoke
   green end to end.
+- L7 (native review closed, 2026-11-21): lineage `review-525193433da78328`, medium tier,
+  lenses risk+reliability (both reviewer runs + provider refuter run relayed under user
+  consent). Refuter corroborated one CRITICAL introduced finding:
+  `R3-reconnect-wipes-wpdefaults` — connect's upsert rewrote `Integration.meta` to
+  `{ url }`, so a reconnect silently deleted publishing `wpDefaults`. Corrected in
+  `e2b7da2` (merge existing meta, own only the url key; RED→GREEN regression test, 37
+  diff lines of the 200 budget), targeted validator approved, acknowledgement burned.
+  10 advisory (non-blocking) findings recorded: decrypt-failure 500 mapping, SSRF egress
+  scoping of the validation ping, wpDefaults size caps, 403-code rename client blast
+  radius, e2e fixture residue, HTTP-level guard coverage for integrations, lenient
+  2xx-success shape. All are follow-up candidates, none reopens this review.
