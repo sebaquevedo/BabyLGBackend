@@ -208,6 +208,31 @@ describe('IntegrationsService — /websites/:id/integrations', () => {
         appPassword: 'nueva clave 9876',
       });
     });
+
+    it('R3 reconnect merges meta instead of overwriting it: wpDefaults survive a reconnect', async () => {
+      await service.connect(ownerId, websiteId, 'wordpress', connectPayload);
+
+      // The publishing-settings feature stores its defaults here (CRITICAL finding
+      // R3-reconnect-wipes-wpdefaults: the old update branch wiped this to { url }).
+      await prisma.integration.update({
+        where: { websiteId_kind: { websiteId, kind: IntegrationKind.WORDPRESS } },
+        data: { meta: { url: 'kinesilk.cl', wpDefaults: { category: 'news', tags: ['a'] } } },
+      });
+
+      await service.connect(ownerId, websiteId, 'wordpress', {
+        url: 'kinesilk.cl',
+        mode: 'app-password',
+        username: 'oli',
+        appPassword: 'nueva clave 9876',
+      });
+
+      const row = await prisma.integration.findUniqueOrThrow({
+        where: { websiteId_kind: { websiteId, kind: IntegrationKind.WORDPRESS } },
+      });
+      const meta = row.meta as { url: string; wpDefaults?: unknown };
+      expect(meta.url).toBe('kinesilk.cl');
+      expect(meta.wpDefaults).toEqual({ category: 'news', tags: ['a'] });
+    });
   });
 
   describe('test', () => {

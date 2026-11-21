@@ -96,6 +96,14 @@ export class IntegrationsService {
       encryptionKey(),
     );
 
+    // Reconnect must never wipe meta managed by other features (publishing wpDefaults,
+    // canManageOptions from the validation ping): merge into the existing meta, only the
+    // url is owned by connect.
+    const existing = await this.prisma.integration.findUnique({
+      where: { websiteId_kind: { websiteId, kind } },
+    });
+    const meta = { ...((existing?.meta ?? {}) as Record<string, unknown>), url };
+
     const row = await this.prisma.integration.upsert({
       where: { websiteId_kind: { websiteId, kind } },
       create: {
@@ -103,12 +111,12 @@ export class IntegrationsService {
         kind,
         status: IntegrationStatus.PENDING,
         credentials: envelope,
-        meta: { url },
+        meta,
       },
       update: {
         status: IntegrationStatus.PENDING,
         credentials: envelope,
-        meta: { url },
+        meta,
         lastError: null,
       },
     });
