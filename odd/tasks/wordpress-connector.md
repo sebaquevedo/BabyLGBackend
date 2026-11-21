@@ -1,0 +1,57 @@
+# WordPress connector slice (transport A — application passwords)
+
+Integrations module, MVP scope only: WordPress via application passwords (transport A).
+Transport B (citera-connector plugin), rotate-key, and Google OAuth are later slices.
+
+## Specs
+
+- S1: Transport A is the default, no plugin: core WP REST with a WordPress application
+  password. Credentials stored in `Integration.credentials` as
+  `{ mode: "app-password", username, appPassword }`, encrypted at rest.
+- S2: Status machine per site card (Awaiting → Connected / Action needed, BLG parity):
+  `PENDING` = credentials saved but not yet validated by the test step → `CONNECTED` when
+  the test publish (connector) or validation ping (app-password) succeeds → `ERROR` when it
+  fails or the validation window expires ("Action needed", reason in `lastError`).
+  `DISCONNECTED` = no credentials or disconnected.
+- S3: WP-side defaults (category, tags, author, default post status, featured image on/off)
+  live in `Integration.meta.wpDefaults` — no new table.
+- S4: Endpoints per the contract table:
+  - `GET /websites/:id/integrations` → kind, status, lastSyncAt, lastError (never credentials).
+  - `POST /websites/:id/integrations/:kind/connect` → body superset
+    `{ url, mode: "app-password" | "connector", username?, appPassword?, apiKey? }`
+    (`username`+`appPassword` required for app-password, `apiKey` for connector).
+  - `POST /websites/:id/integrations/:kind/test` → `{ ok, latencyMs, version? }`; for
+    WordPress it may run the wizard's test article so `PENDING → CONNECTED`.
+  - `DELETE /websites/:id/integrations/:kind` → disconnect and wipe credentials.
+  Out of this slice (contract reserves them): `rotate-key` (transport B),
+  `/integrations/google/callback`, `/wordpress/ping`.
+- S5: `GET/PATCH /websites/:id/settings/publishing` → autoPublish, connector, wpDefaults
+  (category, tags, author, defaultStatus, featuredImage — stored in `Integration.meta`).
+- S6: Tenancy and errors match the websites module: a foreign user's website answers
+  `404 { code: "website_not_found" }`, never `403`; mutating integrations or settings
+  requires OWNER/ADMIN (`403 forbidden_role` otherwise); validation errors are
+  `400 { code: ... }` with clear codes (`url_invalid`, `mode_invalid`,
+  `app_password_invalid`, `connector_body_invalid`, `wp_defaults_invalid`).
+- S7: Accepted and rejected publish attempts are logged to the activity feed without raw
+  IPs (BLG parity, §12.3). These kinds arrive with the publish queue slice; the `test`
+  validation ping of this slice must set `lastSyncAt` but needs no new ActivityKind yet.
+
+## Tasks
+
+| ID | Specs | Route | Commit |
+| --- | --- | --- | --- |
+| T1 | S2 | inline | Prisma migration: `IntegrationStatus` gains `PENDING` |
+| T2 | S1 | inline | credentials encryption helper (AES-256-GCM, env key) + unit tests |
+| T3 | S1, S2, S4, S6 | worker | integrations module: list/connect/test/disconnect + WP validation ping + tests |
+| T4 | S5, S6 | worker | settings publishing GET/PATCH with `meta.wpDefaults` + tests |
+| T5 | S1–S6 | inline | OpenAPI cross-check, HTTP smoke, work-unit commits |
+
+## Log
+
+- L1: design session 2026-11-15 froze the connector model (human approved): "me gusta la
+  propuesta del superset asi cubres distintos casos" — superset connect body accepted,
+  application passwords first, plugin extras parked as a later slice. Docs-only freeze;
+  implementation started when the human said "continuamos?" on 2026-11-21.
+- L2: `Integration` already exists (`prisma/schema.prisma:238`) with `credentials Json?`,
+  `meta Json?`, `@@unique([websiteId, kind])`; only the `PENDING` enum value is needed.
+  No `IntegrationsModule` yet (`src/` has auth, common, websites).
