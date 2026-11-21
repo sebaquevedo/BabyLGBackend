@@ -33,7 +33,7 @@ export class RolesGuard implements CanActivate {
 
     if (!role || !required.includes(role)) {
       throw new ForbiddenException({
-        code: 'insufficient_role',
+        code: 'forbidden_role',
         message: `This action requires one of: ${required.join(', ')}.`,
       });
     }
