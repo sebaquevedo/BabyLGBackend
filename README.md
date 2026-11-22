@@ -127,6 +127,18 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 - Website - [https://nestjs.com](https://nestjs.com/)
 - Twitter - [@nestframework](https://twitter.com/nestframework)
 
+## Project docs
+
+Working documents live outside this repo in the workspace container:
+
+- `../docs/api-contract.md` — frozen API contract; every slice implements a piece of it.
+- `../docs/product-spec.md` — product scope and phases (P0–P3) plus open owner decisions.
+- `../docs/pending-work.md` — canonical register of pending work, owner decisions, and
+  review follow-ups.
+- `../docs/provider-evaluation.md` — provider decisions for the publisher (text: GLM via
+  the nan gateway; hero images: nano-banana).
+- `odd/tasks/*.md` — ODD feature documents for implemented slices (specs, tasks, evidence).
+
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
