@@ -5,6 +5,7 @@ import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
 import { MediaModule } from './media/media.module.js';
+import { AssetsModule } from './assets/assets.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 import { WebsitesModule } from './websites/websites.module.js';
 
@@ -18,6 +19,7 @@ import { WebsitesModule } from './websites/websites.module.js';
     WebsitesModule,
     IntegrationsModule,
     MediaModule,
+    AssetsModule,
   ],
   controllers: [AppController],
   providers: [AppService],
