@@ -4,9 +4,13 @@ import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
+import { JobsModule } from './jobs/jobs.module.js';
+import { KeywordsModule } from './keywords/keywords.module.js';
 import { MediaModule } from './media/media.module.js';
+import { PlanModule } from './plan/plan.module.js';
 import { AssetsModule } from './assets/assets.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { TextModule } from './text/text.module.js';
 import { WebsitesModule } from './websites/websites.module.js';
 
 @Module({
@@ -17,9 +21,13 @@ import { WebsitesModule } from './websites/websites.module.js';
     PrismaModule,
     AuthModule,
     WebsitesModule,
+    KeywordsModule,
     IntegrationsModule,
     MediaModule,
+    TextModule,
     AssetsModule,
+    JobsModule,
+    PlanModule,
   ],
   controllers: [AppController],
   providers: [AppService],

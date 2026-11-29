@@ -8,7 +8,9 @@
 
 export type ActivityItemKind =
   | 'article_published'
+  | 'article_drafted'
   | 'topic_researched'
+  | 'keyword_planned'
   | 'article_improved'
   | 'backlink_added'
   | 'social_opportunity_found'

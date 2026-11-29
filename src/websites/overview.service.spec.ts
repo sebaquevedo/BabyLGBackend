@@ -21,6 +21,11 @@ import {
  */
 const TAG = '@test.citera.local';
 
+/** A fixed day inside `America/Santiago`, so the feed window never straddles midnight. */
+const FEED_DAY = '2026-11-20';
+/** 12:00Z on that day = 09:00 local, with room for the 25 one-minute rows. */
+const FEED_BASE = new Date('2026-11-20T12:00:00.000Z');
+
 describe('OverviewService — GET /websites/:id/overview', () => {
   let service: OverviewService;
   let prisma: PrismaService;
@@ -81,8 +86,10 @@ describe('OverviewService — GET /websites/:id/overview', () => {
       },
     });
 
-    // 25 activities: the feed must cap at 20 and still report the true count.
-    const base = Date.now() - 25 * 60_000;
+    // 25 activities: the feed must cap at 20 and still report the true count. They are pinned to
+    // FEED_DAY instead of `now - 25min`: the feed window is one day in the site's timezone, so a
+    // block anchored to `now` straddles midnight for 25 minutes a day and the count breaks.
+    const base = FEED_BASE.getTime();
     for (let i = 0; i < 25; i += 1) {
       await prisma.activityLog.create({
         data: {
@@ -184,7 +191,7 @@ describe('OverviewService — GET /websites/:id/overview', () => {
   });
 
   it('S5 caps the feed at 20 but reports the true total, newest first', async () => {
-    const overview = await service.build(richWebsiteId);
+    const overview = await service.build(richWebsiteId, FEED_DAY);
 
     expect(overview.activity.total).toBe(25);
     expect(overview.activity.items).toHaveLength(20);
@@ -194,7 +201,7 @@ describe('OverviewService — GET /websites/:id/overview', () => {
   });
 
   it('S5 carries the provenance keys on article activities', async () => {
-    const overview = await service.build(richWebsiteId);
+    const overview = await service.build(richWebsiteId, FEED_DAY);
     const article = overview.activity.items[0];
 
     expect(article?.kind).toBe('article_published');
@@ -209,7 +216,7 @@ describe('OverviewService — GET /websites/:id/overview', () => {
   });
 
   it('S5 nextSteps[].kind is only "required" or "optional"', async () => {
-    const overview = await service.build(richWebsiteId);
+    const overview = await service.build(richWebsiteId, FEED_DAY);
 
     expect(overview.nextSteps.length).toBeGreaterThan(0);
     for (const step of overview.nextSteps) {
@@ -223,7 +230,7 @@ describe('OverviewService — GET /websites/:id/overview', () => {
   });
 
   it('S4 measures what exists: health, visibility, backlinks and the plan counts', async () => {
-    const overview = await service.build(richWebsiteId);
+    const overview = await service.build(richWebsiteId, FEED_DAY);
 
     expect(overview.scores.siteHealth).toMatchObject({
       overall: 82,

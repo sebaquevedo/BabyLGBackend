@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ActivityKind, IntegrationKind, IntegrationStatus, PlanItemStatus } from '../prisma/generated/client.js';
+// Day windows and the `YYYY-MM-DD` wire format are shared with the plan calendar.
+import { dayWindow, isoDay } from './day-window.js';
 import {
   ACTIVITY_ITEM_CAP,
   type ActivityItem,
@@ -12,13 +14,14 @@ import {
 
 /**
  * `ActivityKind` is the authoritative list of events. The API exposes it in snake_case, which
- * is the mapping the front binds against; the contract's earlier example
- * (`article_drafted`, `backlink_joined`, `keyword_planned`) named events that do not exist as
- * kinds, so the enum wins and the contract was corrected.
+ * is the mapping the front binds against. `ARTICLE_DRAFTED` and `KEYWORD_PLANNED` were named by the
+ * contract before the enum had them; the publisher slice writes them, so they were added.
  */
 const ACTIVITY_KIND: Record<ActivityKind, ActivityItemKind> = {
   ARTICLE_PUBLISHED: 'article_published',
+  ARTICLE_DRAFTED: 'article_drafted',
   TOPIC_RESEARCHED: 'topic_researched',
+  KEYWORD_PLANNED: 'keyword_planned',
   ARTICLE_IMPROVED: 'article_improved',
   BACKLINK_ADDED: 'backlink_added',
   SOCIAL_OPPORTUNITY_FOUND: 'social_opportunity_found',
@@ -48,7 +51,9 @@ const RUNNING_STATUSES: PlanItemStatus[] = [
 
 const DEFAULT_HREF: Record<ActivityItemKind, string> = {
   article_published: '/content-plan',
+  article_drafted: '/content-plan',
   topic_researched: '/content-plan',
+  keyword_planned: '/content-plan',
   article_improved: '/content-plan',
   backlink_added: '/backlinks',
   social_opportunity_found: '/socials',
@@ -57,38 +62,6 @@ const DEFAULT_HREF: Record<ActivityItemKind, string> = {
   visibility_run_completed: '/ai-visibility',
   failed: '/site-health',
 };
-
-/** `en-CA` formats as YYYY-MM-DD, which is the wire format the day stepper posts back. */
-function isoDay(at: Date, timeZone: string): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(at);
-}
-
-/** Offset of `timeZone` at a given instant, in milliseconds, read from the ICU data. */
-function zoneOffsetMs(at: Date, timeZone: string): number {
-  const name = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' })
-    .formatToParts(at)
-    .find((part) => part.type === 'timeZoneName')?.value;
-
-  const match = /GMT([+-])(\d{2}):?(\d{2})?/.exec(name ?? '');
-  if (!match) return 0;
-  const sign = match[1] === '-' ? -1 : 1;
-  return sign * ((Number(match[2]) * 60 + Number(match[3] ?? 0)) * 60_000);
-}
-
-/**
- * UTC window for a calendar day in `timeZone`. Used to answer "what happened that day" without
- * storing a per-site day column: the day is a view, the instants are the data.
- */
-function dayWindow(day: string, timeZone: string): { start: Date; end: Date } {
-  const midnightUtc = new Date(`${day}T00:00:00.000Z`);
-  const start = new Date(midnightUtc.getTime() - zoneOffsetMs(midnightUtc, timeZone));
-  return { start, end: new Date(start.getTime() + 24 * 60 * 60_000) };
-}
 
 function scoreStatus(overall: number): 'good' | 'warn' | 'bad' {
   if (overall >= 80) return 'good';
