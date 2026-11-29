@@ -37,9 +37,9 @@ consumer.
 
 | ID | Specs | Route | Evidence |
 | --- | --- | --- | --- |
-| T1 | S3, S5 | worker | contract + fake + env selection, tests |
-| T2 | S1, S2 | worker | S3 implementation with injectable transport, tests |
-| T3 | S4, S6, S7 | worker | `AssetsService`, module wiring, `env.example`, tests |
+| T1 | S3, S5 | worker | contract + fake + env selection, tests — `f37eb97` |
+| T2 | S1, S2 | worker | S3 implementation with injectable transport, tests — `f37eb97` |
+| T3 | S4, S6, S7 | worker | `AssetsService`, module wiring, `env.example`, tests — `f37eb97` |
 
 ## Log
 
@@ -53,3 +53,14 @@ consumer.
   That is a later slice and does not change this one.
 - **L3** (parent, 2026-11-28): model chosen for production is **Backblaze B2 over its S3-compatible
   API**, with `@aws-sdk/client-s3` as the client; the bucket is public with random keys.
+- **L4** (parent, 2026-11-29): slice implemented and committed as `f37eb97`
+  (`feat(assets): S3-compatible asset storage with upload-then-record ordering`), on branch
+  `feat/image-and-asset-backends` together with the media seam `c15489b`. Native assess of the
+  committed range `main..HEAD` returned tier `medium`, `reviewDue: false` (`under_budget`), so no
+  native review was started; the branch is local-only with no upstream yet.
+- **L5** (parent, 2026-11-29): verification re-run found one impossible test — the cleanup spec read
+  the key back from `puts`, but `FakeAssetStorage.remove()` deletes it from `puts` by design, so
+  that assertion could never pass. The rule is now asserted through `removals` (exactly one key,
+  matching `<websiteId>/hero/<uuid>.png`) plus an empty `puts`. Re-verified: 71/71 unit, 2/2 e2e,
+  `prisma migrate status` up to date. Note: Prisma CLI needs `127.0.0.1` for the local database
+  (Docker publishes IPv4 only), while the Node client reaches `localhost` fine.

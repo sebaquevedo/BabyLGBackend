@@ -104,8 +104,9 @@ describe('AssetsService — upload first, then record', () => {
       }),
     ).rejects.toBeInstanceOf(Error);
 
-    const [key] = [...storage.puts.keys()];
-    expect(key).toBeDefined();
-    expect(storage.removals).toContain(key);
+    const [key] = [...storage.removals];
+    expect(storage.removals).toHaveLength(1);
+    expect(key).toMatch(new RegExp(`^website-that-does-not-exist/hero/[0-9a-f-]{36}\\.png$`));
+    expect([...storage.puts.keys()]).toEqual([]);
   });
 });
