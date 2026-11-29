@@ -1,0 +1,110 @@
+# Publisher — keyword intake, content plan, article generation, hero image, approve, publish
+
+The last P0 slice: everything the frozen contract describes between a keyword and a published
+WordPress post. The pieces exist separately (`AssetsService`, `ImageProvider`, transport-A
+credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
+
+## Specs
+
+- **S1 — Jobs are a Postgres table, not BullMQ.** Owner decision (2026-11-28): "no BullMQ; a
+  Postgres-backed job table claimed with `FOR UPDATE SKIP LOCKED` behind a `JobQueue` interface,
+  plus `@nestjs/schedule` for the calendar." `docs/api-contract.md` §Jobs keeps its queue names
+  and idempotency keys (`research:<websiteId>:<date>`, `writing:<planItemId>:<promptVersion>`,
+  `publishing:<articleId>:<hash>`) and its rules — "3 attempts with exponential backoff,
+  per-website concurrency 1 for `writing` and `publishing` (avoid double publish), every terminal
+  failure writes an `activity_log` row with `kind = FAILED`" — but the transport is the Postgres
+  table. The contract section is amended by T1, as docs travel with the behavior.
+- **S2 — the frozen routes, verbatim.** Contract §Keywords & content plan: `GET/POST
+  /websites/:id/keywords`, `POST /websites/:id/keywords/research` (202), `DELETE
+  /websites/:id/keywords/:keywordId`, `GET /websites/:id/clusters`, `GET
+  /websites/:id/plan?from&to`, `POST /websites/:id/plan`, `PATCH|DELETE
+  /websites/:id/plan/:itemId`, `POST /websites/:id/plan/:itemId/generate` (202). Contract
+  §Articles: `GET /websites/:id/articles?status=&from=&to=`, `GET
+  /websites/:id/articles/:articleId`, `PATCH /websites/:id/articles/:articleId`, `POST
+  /websites/:id/articles/:articleId/approve` (DRAFT → APPROVED), `POST
+  /websites/:id/articles/:articleId/publish` (202), `POST
+  /websites/:id/articles/:articleId/regenerate` (202, keeps the plan item), `GET
+  /websites/:id/articles/:articleId/revisions`, `GET /websites/:id/articles/counts`.
+  "Long work never blocks a request" (contract §Conventions), so `generate`, `publish`,
+  `regenerate` and `research` answer 202 and enqueue.
+- **S3 — two state machines, never one ambiguous field.** Contract §Status derivation: the API
+  exposes lowercase `planStatus` for `ContentPlanItem.status` (`QUEUED|RESEARCHING → queued`,
+  `WRITING → writing`, `READY|APPROVED → review`, `SCHEDULED|PUBLISHING → scheduled`, `PUBLISHED
+  → published`, `FAILED|SKIPPED → failed`) and `status` for `Article.status` (`DRAFT → draft`,
+  `PENDING_REVIEW → review`, `APPROVED → approved`, `PUBLISHED → published`, `FAILED → failed`),
+  "and **never** the raw enum". A plan row carries `planStatus`, plus `articleId` and `status`
+  when an article exists. Counters: `review` = articles with status `review`; `queued` = plan
+  items with `planStatus` in `queued|writing|scheduled`.
+- **S4 — the text provider is a seam, not an import.** Mirrors `ImageProvider`: one
+  `TextProvider` interface, `TEXT_PROVIDER=glm|fake` selected by env, an unknown value throws a
+  typed configuration error at module instantiation, and the transport is injectable so tests
+  never reach the network. Provider decision (owner, frozen in `docs/provider-evaluation.md` §1):
+  "nos quedamos con lo que tenemos disponible, nan-builders con GLM". *Open*: the gateway base
+  URL, auth header and model id are not documented anywhere in the repo — the implementation
+  reads them from env and the exact values stay an owner confirmation, not an invention.
+- **S5 — correctness is validated in code, not trusted to the model.** `docs/provider-evaluation.md`
+  §1: "Word-count discipline and anchor-mesh rules must be enforced by the prompt contract and a
+  validation pass … not trusted to the model." A generated article is rejected (and the job fails
+  with a typed reason) when it misses its word range, its required headings, its title/meta
+  lengths or its image spec.
+- **S6 — hero images travel through the built seams.** `imageService.render(imageSpec)` produces
+  bytes with provenance; `AssetsService.create()` stores them; `Article.heroAssetId` points at the
+  row and the asset's `meta` keeps `{provider, model, prompt, seed, bytes, width, height}`
+  (asset-storage S6). No new storage code in this slice.
+- **S7 — publish is off by default and goes over transport A.** Contract §Publishing policy:
+  `autoPublish` defaults to `false`, and "when off, a generated article lands in `Article.status =
+  PENDING_REVIEW`". Publishing pushes over the already-built transport-A credentials
+  (`{mode:'app-password', username, appPassword}`, decrypted through
+  `decryptCredentials`), upserts by slug, and records `wpPostId` and `publishedAt`. Contract
+  §Integrations: "Accepted and rejected publish attempts are logged to the activity feed without
+  raw IPs."
+- **S8 — new activity kinds are additive.** `article_drafted` is already named by the contract
+  (§overview `meta` discrimination) and `keyword_planned` too; the Prisma enum lacks them, so a
+  migration adds them and `overview.service.ts`'s kind mapping keeps working unchanged.
+- **S9 — non-goals of this slice.** Brand/catalog/competitors extraction, the DataForSEO research
+  provider (`KeywordDataProvider` stays a later slice; `POST /keywords/research` enqueues a job
+  that fails typed as "provider not configured" instead of pretending to work), site health, AI
+  visibility, socials, backlinks, billing, transport B (the `citera-connector` plugin), and any
+  cadence the calendar does not ask for.
+
+## Tasks
+
+| ID | Specs | Route | Evidence |
+| --- | --- | --- | --- |
+| T1 | S1, S8 | inline | `Job` model + migration `20261129030158_jobs`, `JobQueue` (claim `FOR UPDATE SKIP LOCKED`, attempts, backoff), runner, terminal failure → activity; contract §Jobs amended; 10 tests — `6cb840e` |
+| T2 | S2, S3 | pending | keywords + clusters read/create/delete; `planStatus`-style derivation only where it applies |
+| T3 | S2, S3 | pending | plan calendar (`?from&to`, grouped by date + counters), create/patch/delete |
+| T4 | S4, S5 | pending | `TextProvider` seam (glm + fake), prompt contract, article DTO + validation pass |
+| T5 | S2, S3, S6 | pending | articles read endpoints + `generate` job (202): text → validation → hero → DRAFT/PENDING_REVIEW → activity |
+| T6 | S2, S7 | pending | `approve` + `publish` job: transport-A upsert by slug, `wpPostId`, `publishedAt`, activity |
+| T7 | S2 | pending | `regenerate` (keeps the plan item) + `revisions` |
+
+## Log
+
+- **L1** (owner, 2026-11-29): "continuamos", then chose the next slice with the words
+  "Publisher: plan + generación + push a WordPress" — the one that "desbloquea el producto
+  end-to-end: keywords → calendario → artículo GLM → hero (ComfyUI/nano-banana) → aprobación →
+  push por transport A".
+- **L2** (parent, 2026-11-29): evidence gathered before writing — contract routes read from
+  `docs/api-contract.md` §Keywords & content plan (258-271), §Articles (273-325), §Jobs (386-402),
+  §WordPress connector (404-418); P0 scope from `docs/product-spec.md` §6 (222-226); provider
+  decisions from `docs/provider-evaluation.md` §1-2. Schema already carries `Keyword`, `Cluster`,
+  `ContentPlanItem`, `Article`, `ArticleRevision`, `Asset`, `ActivityLog`; the gaps are the job
+  table, the `Article.heroAssetId` relation (a bare `String` today) and two `ActivityKind` values.
+- **L3** (parent, 2026-11-29): order chosen deliberately — T1 first, because `generate`, `publish`
+  and `research` all answer 202 and the queue is what makes that honest; the owner already froze
+  its design, so it carries no open decision.
+- **L4** (parent, 2026-11-29): T1 done in `6cb840e`. Verified: build + oxlint clean, **81/81 unit**,
+  **2/2 e2e**, migration applied. Three things worth remembering:
+  (a) `prisma migrate dev` did **not** regenerate the client in Prisma 7 — `npx prisma generate` is a
+  separate step, otherwise every `prisma.job.*` fails to type-check;
+  (b) the queue is global, so two spec files that both `claim()` steal each other's jobs — queue and
+  runner tests live in one file and that file owns (and clears) the `jobs` table;
+  (c) a provider whose constructor takes an options object must be registered with `useFactory`,
+  or Nest tries to inject the options parameter and the whole app fails to boot.
+- **L5** (parent, 2026-11-29): found and fixed a pre-existing time bomb while verifying —
+  `overview.service.spec.ts` seeded 25 activities from `now - 25min` while the feed is windowed to
+  one day in the site's timezone, so it failed whenever the suite ran inside the 25 minutes after
+  local midnight (and passed the rest of the day). Rows are now pinned to a fixed day and the reads
+  pass it explicitly. The runner is **not** wired into `app.module.ts` yet: with no handler
+  registered, a poller would only burn claims, so it arrives with the first handler in T5.
