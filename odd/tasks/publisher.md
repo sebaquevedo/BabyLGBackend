@@ -72,7 +72,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | ID | Specs | Route | Evidence |
 | --- | --- | --- | --- |
 | T1 | S1, S8 | inline | `Job` model + migration `20261129030158_jobs`, `JobQueue` (claim `FOR UPDATE SKIP LOCKED`, attempts, backoff), runner, terminal failure → activity; contract §Jobs amended; 10 tests — `6cb840e` |
-| T2 | S2, S3 | pending | keywords + clusters read/create/delete; `planStatus`-style derivation only where it applies |
+| T2 | S2, S3 | worker | keywords (`GET`/`POST` bulk/`DELETE`) + `GET /clusters`, transaction per batch, `409 keyword_duplicate`, 10 HTTP tests — `242fbb1` |
 | T3 | S2, S3 | pending | plan calendar (`?from&to`, grouped by date + counters), create/patch/delete |
 | T4 | S4, S5 | pending | `TextProvider` seam (glm + fake), prompt contract, article DTO + validation pass |
 | T5 | S2, S3, S6 | pending | articles read endpoints + `generate` job (202): text → validation → hero → DRAFT/PENDING_REVIEW → activity |
@@ -108,3 +108,14 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   local midnight (and passed the rest of the day). Rows are now pinned to a fixed day and the reads
   pass it explicitly. The runner is **not** wired into `app.module.ts` yet: with no handler
   registered, a poller would only burn claims, so it arrives with the first handler in T5.
+- **L6** (parent, 2026-11-29): T2 done in `242fbb1` by a worker, verified by me: **91/91 unit**
+  (three consecutive runs), build + oxlint clean. S3 turned out not to apply to this surface —
+  keywords and clusters carry no status field — so nothing was derived. Clusters cannot be created
+  yet (S2/S9): `GET /clusters` stays empty until the research job exists.
+- **L7** (owner, 2026-11-29): the native review of T1 stalled on its refuter slot — two identical
+  `operation_timeout` failures at the 120 s per-capture budget although the reviewer itself finished
+  in 65 s with `mutation_outcome: not_started`. The owner chose to disable receipt-driven
+  development **for this clone** (`gentle-ai review mode disable --scope clone`) rather than keep
+  paying for retries. T1 therefore has no native verdict: it stands on its own checks (81/81 unit,
+  2/2 e2e at the time) and on this document, and the owner's review is the gate now. The global
+  switch is untouched, so other clones and future slices can turn it back on.
