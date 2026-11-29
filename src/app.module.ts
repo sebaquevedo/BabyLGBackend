@@ -10,6 +10,7 @@ import { MediaModule } from './media/media.module.js';
 import { PlanModule } from './plan/plan.module.js';
 import { AssetsModule } from './assets/assets.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { TextModule } from './text/text.module.js';
 import { WebsitesModule } from './websites/websites.module.js';
 
 @Module({
@@ -23,6 +24,7 @@ import { WebsitesModule } from './websites/websites.module.js';
     KeywordsModule,
     IntegrationsModule,
     MediaModule,
+    TextModule,
     AssetsModule,
     JobsModule,
     PlanModule,
