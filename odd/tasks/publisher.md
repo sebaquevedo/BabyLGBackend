@@ -74,7 +74,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T1 | S1, S8 | inline | `Job` model + migration `20261129030158_jobs`, `JobQueue` (claim `FOR UPDATE SKIP LOCKED`, attempts, backoff), runner, terminal failure → activity; contract §Jobs amended; 10 tests — `6cb840e` |
 | T2 | S2, S3 | worker | keywords (`GET`/`POST` bulk/`DELETE`) + `GET /clusters`, transaction per batch, `409 keyword_duplicate`, 10 HTTP tests — `242fbb1` |
 | T3 | S2, S3 | worker | plan calendar (`?from&to`, grouped by day, derived `planStatus`) + CRUD + `/articles/counts`; day helpers extracted to `src/websites/day-window.ts`; 14 HTTP tests |
-| T4 | S4, S5 | pending | `TextProvider` seam (glm + fake), prompt contract, article DTO + validation pass |
+| T4 | S4, S5 | worker | `TextProvider` seam (glm via injectable transport + fake), prompt contract, `validateArticle` with one reason code per rule; `text.module.ts` closed by the parent after the worker was cancelled mid-flight; 29 tests |
 | T5 | S2, S3, S6 | pending | articles read endpoints + `generate` job (202): text → validation → hero → DRAFT/PENDING_REVIEW → activity |
 | T6 | S2, S7 | pending | `approve` + `publish` job: transport-A upsert by slug, `wpPostId`, `publishedAt`, activity |
 | T7 | S2 | pending | `regenerate` (keeps the plan item) + `revisions` |
@@ -126,3 +126,9 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   and null, counters site-wide and equal to `/articles/counts`). Two open consequences recorded
   there: the counters are not range-scoped, and `GET /articles/counts` lives on the plan controller,
   so T5 must keep `counts` winning over `:articleId`.
+- **L9** (parent, 2026-11-29): T4 landed as `afb341b`. The owner stopped for the day while the
+  worker was mid-flight; the worker was cancelled, the tree inspected, and only `text.module.ts` was
+  missing, so the parent wrote it and verified the result instead of discarding ~2k lines of work:
+  **29/29** in `src/text`, **134/134 unit**, **2/2 e2e**, build + oxlint clean. The seam reads env
+  inside a `useFactory` for the same reason T1's queue does. `GLM_BASE_URL`, `GLM_TEXT_MODEL` and
+  `GLM_API_KEY` remain an owner confirmation — the only thing between this and a real draft.
