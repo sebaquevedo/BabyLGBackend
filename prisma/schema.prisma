@@ -118,7 +118,9 @@ enum AssetKind {
 
 enum ActivityKind {
   ARTICLE_PUBLISHED
+  ARTICLE_DRAFTED
   TOPIC_RESEARCHED
+  KEYWORD_PLANNED
   ARTICLE_IMPROVED
   BACKLINK_ADDED
   SOCIAL_OPPORTUNITY_FOUND
@@ -229,6 +231,7 @@ model Website {
   backlinkExchanges BacklinkExchange[]
   assets            Asset[]
   activities        ActivityLog[]
+  jobs              Job[]
 
   @@unique([accountId, domain])
   @@map("websites")
@@ -600,4 +603,53 @@ model ActivityLog {
 
   @@index([websiteId, createdAt])
   @@map("activity_log")
+}
+
+// ---------------------------------------------------------------- jobs
+
+enum JobKind {
+  RESEARCH
+  WRITING
+  PUBLISHING
+  AUDIT
+  VISIBILITY
+  SOCIAL
+  CAROUSEL
+  BACKLINKS
+  IMPROVE
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+}
+
+/// Work that must not block an HTTP request. A Postgres row claimed with `FOR UPDATE SKIP LOCKED`
+/// instead of a BullMQ queue (owner decision, 2026-11-28): the queue names and idempotency keys
+/// stay those of the API contract, the transport is a table we can query with the rest of the data.
+model Job {
+  id             String    @id @default(cuid())
+  websiteId      String
+  kind           JobKind
+  status         JobStatus @default(PENDING)
+  /// Contract-level dedupe (`writing:<planItemId>:<promptVersion>`, `publishing:<articleId>:<hash>`).
+  idempotencyKey String    @unique
+  payload        Json?
+  /// Incremented on every claim, so `attempts > 1` is a retry and not a first try.
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(3)
+  /// Earliest time this job may be claimed; also the backoff deadline after a soft failure.
+  runAt          DateTime  @default(now())
+  lockedAt       DateTime?
+  lastError      String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  website Website @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+
+  @@index([status, runAt])
+  @@index([websiteId, kind])
+  @@map("jobs")
 }

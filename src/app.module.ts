@@ -4,6 +4,7 @@ import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
+import { JobsModule } from './jobs/jobs.module.js';
 import { MediaModule } from './media/media.module.js';
 import { AssetsModule } from './assets/assets.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
@@ -20,6 +21,7 @@ import { WebsitesModule } from './websites/websites.module.js';
     IntegrationsModule,
     MediaModule,
     AssetsModule,
+    JobsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -12,13 +12,14 @@ import {
 
 /**
  * `ActivityKind` is the authoritative list of events. The API exposes it in snake_case, which
- * is the mapping the front binds against; the contract's earlier example
- * (`article_drafted`, `backlink_joined`, `keyword_planned`) named events that do not exist as
- * kinds, so the enum wins and the contract was corrected.
+ * is the mapping the front binds against. `ARTICLE_DRAFTED` and `KEYWORD_PLANNED` were named by the
+ * contract before the enum had them; the publisher slice writes them, so they were added.
  */
 const ACTIVITY_KIND: Record<ActivityKind, ActivityItemKind> = {
   ARTICLE_PUBLISHED: 'article_published',
+  ARTICLE_DRAFTED: 'article_drafted',
   TOPIC_RESEARCHED: 'topic_researched',
+  KEYWORD_PLANNED: 'keyword_planned',
   ARTICLE_IMPROVED: 'article_improved',
   BACKLINK_ADDED: 'backlink_added',
   SOCIAL_OPPORTUNITY_FOUND: 'social_opportunity_found',
@@ -48,7 +49,9 @@ const RUNNING_STATUSES: PlanItemStatus[] = [
 
 const DEFAULT_HREF: Record<ActivityItemKind, string> = {
   article_published: '/content-plan',
+  article_drafted: '/content-plan',
   topic_researched: '/content-plan',
+  keyword_planned: '/content-plan',
   article_improved: '/content-plan',
   backlink_added: '/backlinks',
   social_opportunity_found: '/socials',
