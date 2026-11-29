@@ -73,7 +73,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | --- | --- | --- | --- |
 | T1 | S1, S8 | inline | `Job` model + migration `20261129030158_jobs`, `JobQueue` (claim `FOR UPDATE SKIP LOCKED`, attempts, backoff), runner, terminal failure → activity; contract §Jobs amended; 10 tests — `6cb840e` |
 | T2 | S2, S3 | worker | keywords (`GET`/`POST` bulk/`DELETE`) + `GET /clusters`, transaction per batch, `409 keyword_duplicate`, 10 HTTP tests — `242fbb1` |
-| T3 | S2, S3 | pending | plan calendar (`?from&to`, grouped by date + counters), create/patch/delete |
+| T3 | S2, S3 | worker | plan calendar (`?from&to`, grouped by day, derived `planStatus`) + CRUD + `/articles/counts`; day helpers extracted to `src/websites/day-window.ts`; 14 HTTP tests |
 | T4 | S4, S5 | pending | `TextProvider` seam (glm + fake), prompt contract, article DTO + validation pass |
 | T5 | S2, S3, S6 | pending | articles read endpoints + `generate` job (202): text → validation → hero → DRAFT/PENDING_REVIEW → activity |
 | T6 | S2, S7 | pending | `approve` + `publish` job: transport-A upsert by slug, `wpPostId`, `publishedAt`, activity |
@@ -119,3 +119,10 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   paying for retries. T1 therefore has no native verdict: it stands on its own checks (81/81 unit,
   2/2 e2e at the time) and on this document, and the owner's review is the gate now. The global
   switch is untouched, so other clones and future slices can turn it back on.
+- **L8** (parent, 2026-11-29): T3 done and verified by me — 14/14 plan tests, **105/105 unit**,
+  build + oxlint clean. The contract fixed the route and left the payload shape open, so the shape
+  was a design decision: it is now frozen in `docs/api-contract.md` under the calendar route
+  (`{ from, to, timezone, days: [{date, items}], counters }`, `articleId`/`status` always present
+  and null, counters site-wide and equal to `/articles/counts`). Two open consequences recorded
+  there: the counters are not range-scoped, and `GET /articles/counts` lives on the plan controller,
+  so T5 must keep `counts` winning over `:articleId`.
