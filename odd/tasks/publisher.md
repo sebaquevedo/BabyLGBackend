@@ -75,7 +75,8 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T2 | S2, S3 | worker | keywords (`GET`/`POST` bulk/`DELETE`) + `GET /clusters`, transaction per batch, `409 keyword_duplicate`, 10 HTTP tests — `242fbb1` |
 | T3 | S2, S3 | worker | plan calendar (`?from&to`, grouped by day, derived `planStatus`) + CRUD + `/articles/counts`; day helpers extracted to `src/websites/day-window.ts`; 14 HTTP tests |
 | T4 | S4, S5 | worker | `TextProvider` seam (glm via injectable transport + fake), prompt contract, `validateArticle` with one reason code per rule; `text.module.ts` closed by the parent after the worker was cancelled mid-flight; 29 tests |
-| T5 | S2, S3, S6 | pending | articles read endpoints + `generate` job (202): text → validation → hero → DRAFT/PENDING_REVIEW → activity |
+| T5a | S2, S3 | pending | articles read routes (`GET /articles?status=&from=&to=`, `GET /articles/:articleId`) with the derived lowercase `status` and provenance; `counts` must keep winning over `:articleId`; tests |
+| T5b | S2, S6, S7 | pending | `POST /plan/:itemId/generate` (202, idempotency key `writing:<planItemId>:<promptVersion>`) + the `writing` handler: brief → text → `validateArticle` → hero via `ImageProvider` → `AssetsService` → `Article` (PENDING_REVIEW when `autoPublish` is off) → plan item `READY` → `article_drafted` activity; `JobRunner` wired; `Article.heroAssetId` gets its relation; tests |
 | T6 | S2, S7 | pending | `approve` + `publish` job: transport-A upsert by slug, `wpPostId`, `publishedAt`, activity |
 | T7 | S2 | pending | `regenerate` (keeps the plan item) + `revisions` |
 
@@ -132,3 +133,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   **29/29** in `src/text`, **134/134 unit**, **2/2 e2e**, build + oxlint clean. The seam reads env
   inside a `useFactory` for the same reason T1's queue does. `GLM_BASE_URL`, `GLM_TEXT_MODEL` and
   `GLM_API_KEY` remain an owner confirmation — the only thing between this and a real draft.
+- **L10** (parent, 2026-11-29): the slice was delivered as PR #1 (`feat/publisher-core`, merged as
+  `427e73e`) after T4. T5 was then split in two, because read routes and the generation pipeline are
+  different risks (one is a response shape, the other spends model money and writes three tables):
+  T5a read routes, T5b generate + handler + runner wiring.
