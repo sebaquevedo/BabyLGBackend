@@ -169,3 +169,14 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   (T6), and until then every generated article lands in `PENDING_REVIEW`, which is what the contract
   says for the default and never silently publishes. The live end-to-end (real GLM + ComfyUI hero)
   still waits on the `GLM_*` values from the owner and on ComfyUI being up.
+- **L13** (parent, 2026-11-30): live smoke of T5b against the owner's ComfyUI, after he started
+  ComfyUI Desktop. Real render, no stubs on the image side: `IMAGE_PROVIDER=comfyui` produced a
+  **1344×768 PNG of 1.125.396 bytes** (seed 3772799592, `Juggernaut-XL_v9_RunDiffusionPhoto_v2`), the
+  whole pipeline (brief → fake text → `validateArticle` → hero → asset → article → activity) took
+  **33,995 s**, the plan item ended `READY` and the article `PENDING_REVIEW` with the asset's
+  provenance in `meta`. The image is legible and on-brief (an editorial kitchen for the keyword
+  "cocinas luminosas"), which is the point of a local backend: free iteration before spending on
+  nano-banana. Server state at the time: ComfyUI 0.46.4, `vram_free` 7,47 GB, RAM free ~470 MB — the
+  RAM figure is why the machine is the constraint, not the GPU. Two owner inputs still stand between
+  this and a *fully* real run: `GLM_BASE_URL`/`GLM_TEXT_MODEL`/`GLM_API_KEY` (text was the fake
+  provider here) and `IMAGE_PROVIDER=comfyui` in `back/.env`, which the agent cannot edit.
