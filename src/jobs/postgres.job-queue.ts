@@ -105,6 +105,19 @@ export class PostgresJobQueue implements JobQueue {
 
     return { terminal, job: updated };
   }
+
+  async retry(jobId: string): Promise<Job> {
+    // Guarded by status, like `complete`: a job that is running or pending is not retryable, and
+    // resetting `attempts` on one of those would hide a real attempt from the backoff.
+    const { count } = await this.prisma.job.updateMany({
+      where: { id: jobId, status: 'FAILED' },
+      data: { status: 'PENDING', attempts: 0, runAt: new Date(), lockedAt: null, lastError: null },
+    });
+    if (count === 0) {
+      throw new JobQueueError('job_not_failed', `job ${jobId} is not in a retryable state`);
+    }
+    return this.prisma.job.findUniqueOrThrow({ where: { id: jobId } });
+  }
 }
 
 /** Stored in a single text column, so it must stay short and must never carry a stack. */

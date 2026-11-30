@@ -51,3 +51,13 @@ export interface PlanCalendarDto {
   days: PlanDayDto[];
   counters: PlanCountersDto;
 }
+
+/**
+ * `202` acknowledgement of `POST /plan/:itemId/generate`. The article does not exist yet — the
+ * request only put a `writing` job in the queue — so the body names the work instead of a payload
+ * that would be a lie for the first seconds of its life. Frozen in `docs/api-contract.md`.
+ */
+export interface PlanGenerateAcceptedDto {
+  planItemId: string;
+  jobId: string;
+}

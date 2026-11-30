@@ -1,12 +1,19 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '../prisma/generated/client.js';
-import { ArticleStatus } from '../prisma/generated/client.js';
+import { ArticleStatus, JobKind, PlanItemStatus } from '../prisma/generated/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { JOB_QUEUE, writingKey, type JobQueue } from '../jobs/job-queue.js';
+import { PROMPT_VERSION } from '../text/text-provider.js';
 import { isoDay } from '../websites/day-window.js';
 import { addDays, atDay, dayOf, parseDay, weekStart } from './plan-day.js';
 import { articleStatusOf, planStatusOf, QUEUED_PLAN_STATUSES } from './plan-status.js';
 import type { CreatePlanItemDto, PlanQueryDto, UpdatePlanItemDto } from './plan.dto.js';
-import type { PlanCalendarDto, PlanCountersDto, PlanItemDto } from './plan.types.js';
+import type {
+  PlanCalendarDto,
+  PlanCountersDto,
+  PlanGenerateAcceptedDto,
+  PlanItemDto,
+} from './plan.types.js';
 
 /**
  * A plan item can own more than one article (a regenerate keeps the plan item), so the row links
@@ -28,7 +35,10 @@ type PlanItemRow = Prisma.ContentPlanItemGetPayload<{ include: typeof LATEST_ART
  */
 @Injectable()
 export class PlanService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(JOB_QUEUE) private readonly queue: JobQueue,
+  ) {}
 
   async calendar(
     websiteId: string,
@@ -144,6 +154,78 @@ export class PlanService {
       where: { id: itemId, websiteId },
     });
     if (count === 0) throw planItemNotFound();
+  }
+
+  /**
+   * `POST /plan/:itemId/generate` — the contract's 202: it never writes the article here, it makes
+   * the work idempotent and lets a worker do it (S1/S2).
+   *
+   * The key is `writing:<planItemId>:<promptVersion>` (contract §Jobs), so the interesting cases are
+   * not "create" but "the key already exists":
+   *
+   * - `PENDING`/`RUNNING` — the request is already accounted for; answer 202 with the same job and
+   *   leave the plan row alone, because a worker may already have moved it to `WRITING`.
+   * - `FAILED` — a retry of the *same* work, which is what the owner's retry button means; re-arm
+   *   the job instead of answering a dead end.
+   * - `DONE` — the article for this version exists. Regenerating is `POST /articles/:id/regenerate`
+   *   (T7), a different operation with a revision trail, so this route refuses instead of pretending
+   *   to queue work it will skip.
+   *
+   * A plan item with neither keyword nor title is refused before anything is enqueued: S5 rejects a
+   * body that never says the keyword, so that job could only burn a generation call and fail.
+   */
+  async generate(websiteId: string, itemId: string): Promise<PlanGenerateAcceptedDto> {
+    const item = await this.prisma.contentPlanItem.findFirst({
+      where: { id: itemId, websiteId },
+      include: { keyword: { select: { term: true } } },
+    });
+    if (!item) throw planItemNotFound();
+
+    const targetKeyword = item.keyword?.term.trim() || item.title?.trim() || '';
+    if (!targetKeyword) {
+      throw new BadRequestException({
+        code: 'plan_item_brief_missing',
+        message: 'The plan item has no keyword and no title, so there is nothing to write about.',
+      });
+    }
+
+    const idempotencyKey = writingKey(item.id, PROMPT_VERSION);
+    const existing = await this.prisma.job.findUnique({
+      where: { idempotencyKey },
+      select: { id: true, status: true },
+    });
+
+    if (existing?.status === 'DONE') {
+      throw new ConflictException({
+        code: 'writing_already_done',
+        message: `This plan item already has an article written at ${PROMPT_VERSION}.`,
+      });
+    }
+
+    let jobId: string;
+    if (!existing) {
+      const job = await this.queue.enqueue({
+        websiteId,
+        kind: JobKind.WRITING,
+        idempotencyKey,
+        payload: { planItemId: item.id },
+      });
+      jobId = job.id;
+    } else if (existing.status === 'FAILED') {
+      jobId = (await this.queue.retry(existing.id)).id;
+    } else {
+      // PENDING or RUNNING: the queue already holds this work, and the row keeps its own status.
+      return { planItemId: item.id, jobId: existing.id };
+    }
+
+    // Fresh or re-armed work: the row is waiting again, and `planStatus` reads `queued` until a
+    // worker claims it and sets `WRITING`.
+    await this.prisma.contentPlanItem.update({
+      where: { id: item.id },
+      data: { status: PlanItemStatus.QUEUED },
+    });
+
+    return { planItemId: item.id, jobId };
   }
 
   private async counters(websiteId: string): Promise<PlanCountersDto> {

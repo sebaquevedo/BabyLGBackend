@@ -315,6 +315,7 @@ model Asset {
   createdAt DateTime  @default(now())
 
   website Website @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  heroArticles Article[] @relation("ArticleHero")
 
   @@index([websiteId, kind])
   @@map("assets")
@@ -405,6 +406,8 @@ model Article {
 
   website    Website           @relation(fields: [websiteId], references: [id], onDelete: Cascade)
   planItem   ContentPlanItem?  @relation(fields: [planItemId], references: [id], onDelete: SetNull)
+  // The stored hero. `SetNull` on purpose: losing an image must not delete the article.
+  heroAsset  Asset?            @relation("ArticleHero", fields: [heroAssetId], references: [id], onDelete: SetNull)
   approvedBy User?             @relation("ArticleApprovals", fields: [approvedById], references: [id], onDelete: SetNull)
   revisions  ArticleRevision[]
   socialAssets SocialAsset[]

@@ -76,7 +76,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T3 | S2, S3 | worker | plan calendar (`?from&to`, grouped by day, derived `planStatus`) + CRUD + `/articles/counts`; day helpers extracted to `src/websites/day-window.ts`; 14 HTTP tests |
 | T4 | S4, S5 | worker | `TextProvider` seam (glm via injectable transport + fake), prompt contract, `validateArticle` with one reason code per rule; `text.module.ts` closed by the parent after the worker was cancelled mid-flight; 29 tests |
 | T5a | S2, S3 | worker | `GET /articles` + `GET /articles/:articleId` with derived `status`, provenance, day window and `revisionCount`; reverse status lookup added to `plan-status.ts` (no duplicate table); 9 HTTP tests |
-| T5b | S2, S6, S7 | pending | `POST /plan/:itemId/generate` (202, idempotency key `writing:<planItemId>:<promptVersion>`) + the `writing` handler: brief → text → `validateArticle` → hero via `ImageProvider` → `AssetsService` → `Article` (PENDING_REVIEW when `autoPublish` is off) → plan item `READY` → `article_drafted` activity; `JobRunner` wired; `Article.heroAssetId` gets its relation; tests |
+| T5b | S2, S5, S6, S7 | inline | `POST /plan/:itemId/generate` (202, key `writing:<planItemId>:<promptVersion>`, repeat rules: no-op while pending, re-arm when failed, `409 writing_already_done`) + the `writing` handler (brief → text → `validateArticle` **before** the hero → `ImageProvider` → `AssetsService` → `Article` PENDING_REVIEW → plan item READY → `ARTICLE_DRAFTED` activity) + `Article.heroAssetId` relation + `JobQueue.retry` + `JobRunner` wired in `AppModule`; 11 HTTP/pipeline tests + 1 queue test, `fileParallelism: false` because the queue is global — commit `e0f5f6a` |
 | T6 | S2, S7 | pending | `approve` + `publish` job: transport-A upsert by slug, `wpPostId`, `publishedAt`, activity |
 | T7 | S2 | pending | `regenerate` (keeps the plan item) + `revisions` |
 
@@ -143,3 +143,29 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   inventing a green. That is the right behaviour; the parent restarted the engine and ran the real
   suite. Two error codes had no contract entry (`article_day_invalid`, `article_range_invalid`) and
   the payload shape was open again, so both are now frozen in `docs/api-contract.md` §Articles.
+- **L12** (parent, 2026-11-30): T5b done inline — the pipeline is one behavior (route → job → text →
+  validation → hero → article → activity), so splitting it across workers would have separated the
+  parts that must agree on ordering. Decisions the contract had left open, frozen in
+  `docs/api-contract.md`:
+  (a) the 202 body is `{ planItemId, jobId }` — at 202 the article does not exist, so naming it would
+  be a lie for the first minute; the client watches `GET /plan`.
+  (b) a repeat is not new work: `PENDING`/`RUNNING` is a no-op with the same job, `FAILED` re-arms the
+  job (the owner's retry of the *same* work), and `DONE` is `409 writing_already_done` because writing
+  a new revision is `regenerate` (T7) and deserves its own revision trail.
+  (c) `400 plan_item_brief_missing` when the item has neither keyword nor title: S5 rejects a body that
+  never says the keyword, so enqueueing would only burn a generation.
+  (d) the brief falls back from the linked keyword to the item's own title.
+  Verified: **155/155 unit**, **2/2 e2e**, build + oxlint clean (three pre-existing
+  `no-base-to-string` warnings in `integrations`, untouched). Two things worth remembering:
+  (a) **the queue is global, so two spec files cannot drain it in parallel** — `claim()` takes any due
+  row, and `jobs.spec.ts` clears the table in `beforeEach`. `vitest.config.ts` now sets
+  `fileParallelism: false`; the suite went from ~13 s to 33 s, which is cheaper than a flake that
+  steals another suite's job. `jobs.spec.ts` owns the queue's rules, `article-generation.spec.ts` owns
+  the pipeline that drains it.
+  (b) `JobQueue.retry` had to exist: the contract says a retry after a terminal failure "needs a new
+  key", which describes a *new version* of the work, and the owner's retry button is the same work.
+  `retry` is guarded by status (`job_not_failed`) so it cannot reset the attempts of a running job.
+  `autoPublish`'s direct-to-publish branch is deliberately absent: it needs the `publishing` handler
+  (T6), and until then every generated article lands in `PENDING_REVIEW`, which is what the contract
+  says for the default and never silently publishes. The live end-to-end (real GLM + ComfyUI hero)
+  still waits on the `GLM_*` values from the owner and on ComfyUI being up.

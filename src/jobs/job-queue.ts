@@ -33,11 +33,17 @@ export interface JobQueue {
    * is what turns into the contract's `kind = FAILED` activity row.
    */
   fail(jobId: string, error: unknown): Promise<{ terminal: boolean; job: Job | null }>;
+  /**
+   * Puts a terminally failed job back in the queue with a fresh attempt budget. The contract says a
+   * retry after a terminal failure "needs a new key", which is what a *new version* of the work
+   * means; asking for the same work again is this, and the owner's retry button is the caller.
+   */
+  retry(jobId: string): Promise<Job>;
 }
 
 export const JOB_QUEUE = 'JOB_QUEUE';
 
-export type JobQueueErrorCode = 'job_not_found' | 'job_not_running';
+export type JobQueueErrorCode = 'job_not_found' | 'job_not_running' | 'job_not_failed';
 
 export class JobQueueError extends Error {
   constructor(
@@ -51,6 +57,14 @@ export class JobQueueError extends Error {
 
 /** `Math.min`-style clamp so a corrupt row cannot schedule a claim in the past or in 2087. */
 export const MAX_BACKOFF_MS = 60 * 60 * 1000;
+
+/**
+ * The contract's `writing` key (`api-contract` §Jobs: `writing:<planItemId>:<promptVersion>`). Both
+ * sides share this one definition: the route that enqueues and the handler that claims.
+ */
+export function writingKey(planItemId: string, promptVersion: string): string {
+  return `writing:${planItemId}:${promptVersion}`;
+}
 
 /**
  * Exponential backoff without jitter: the contract asks for "3 attempts with exponential backoff",

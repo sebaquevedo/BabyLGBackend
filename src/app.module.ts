@@ -5,12 +5,15 @@ import { AppService } from './app.service.js';
 import { ArticlesModule } from './articles/articles.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { IntegrationsModule } from './integrations/integrations.module.js';
+import { JOB_QUEUE, type JobQueue } from './jobs/job-queue.js';
+import { JOB_HANDLERS, JobRunner, type JobHandler } from './jobs/job-runner.service.js';
 import { JobsModule } from './jobs/jobs.module.js';
 import { KeywordsModule } from './keywords/keywords.module.js';
 import { MediaModule } from './media/media.module.js';
 import { PlanModule } from './plan/plan.module.js';
 import { AssetsModule } from './assets/assets.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { PrismaService } from './prisma/prisma.service.js';
 import { TextModule } from './text/text.module.js';
 import { WebsitesModule } from './websites/websites.module.js';
 
@@ -35,6 +38,20 @@ import { WebsitesModule } from './websites/websites.module.js';
     ArticlesModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [
+    AppService,
+    // The queue drains here, and only here: feature modules register *what* they can do
+    // (`JOB_HANDLERS`) and never start a poller themselves, so a test module that imports one of
+    // them never spawns a timer against the database. `JOB_RUNNER_POLL_MS=0` disables the timer and
+    // leaves `JobRunner.drain()` available for tests and one-shot scripts.
+    {
+      provide: JobRunner,
+      useFactory: (queue: JobQueue, prisma: PrismaService, handlers: JobHandler[]) =>
+        new JobRunner(queue, prisma, handlers, {
+          pollMs: Number(process.env.JOB_RUNNER_POLL_MS ?? 1000),
+        }),
+      inject: [JOB_QUEUE, PrismaService, JOB_HANDLERS],
+    },
+  ],
 })
 export class AppModule {}
