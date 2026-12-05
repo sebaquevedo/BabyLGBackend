@@ -100,6 +100,19 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   `code` and is a real refusal to surface). The same resolver serves `IntegrationsService`'s
   connect/test ping, so a site either connects and publishes or fails for a reason that is true.
   `fetch` is injectable so both paths are tested offline.
+- **S12 — plain http is a local-only exception, decided by the host, not by the variable.** A
+  connected site is reached over `https`, always. But publishing needs a WordPress to publish to, and
+  a disposable one on this machine (`docker-compose.wordpress.yml`) serves plain http. So
+  `WORDPRESS_ALLOW_INSECURE=1` downgrades **only** a loopback host — `localhost`, `127.0.0.1`, `::1`,
+  with or without a port — to `http`; every other host keeps `https` even with the switch on, and the
+  switch has to be exactly `1` (`true`, `yes`, `0` and empty all mean "not asked for"). A variable set
+  in the wrong environment therefore cannot silently downgrade a customer's site to cleartext.
+  `connect` accepts a loopback address as a site, which the bare-domain rule alone refuses because it
+  has no dot (`localhost.example.com` is a real domain and stays `https`), and
+  `schemeFor`/`siteOrigin` are the single definition of the scheme every WordPress base is built
+  from. The other half of the pair lives on the WordPress side: core only accepts application
+  passwords over plain http when the site declares `WP_ENVIRONMENT_TYPE = 'local'`, which is what the
+  compose file sets.
 
 ## Tasks
 
@@ -115,6 +128,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T7 | S2 | worker | `regenerate` (202 `{articleId, jobId}`, key `writing:<planItemId>:<promptVersion>+rev<n>`, payload `reason: 'regenerate'`, `409 article_not_regenerable`) + `GET /revisions` (`{data:[{id, reason, bodyHtml, createdAt}]}`, replaced body, newest first) + the handler keeps the replaced body as an `ArticleRevision` before it overwrites; 6 HTTP/pipeline tests, RED observed with the routes removed (6/6 failed) — see L15 |
 | T8 | S2, S10 | worker | `PATCH /articles/:articleId`: the editor's save (`title`, `bodyHtml`, `metaTitle`, `metaDescription`, `slug`), `wordCount` recomputed, S5 rules deliberately not applied, `409 article_slug_taken`, status/approval/provenance/`wpPostId` untouched; on branch `feat/article-editor-save`, stacked on PR #2 |
 | T9 | S11 | worker | REST base resolution per site (`wp-json` → `index.php?rest_route=` only on a 404 that is not JSON), cached per site, shared with `IntegrationsService`'s connect/test ping, injectable `fetch`; tests offline. Found because `devconcept.cl` answers Apache's HTML 404 on `/wp-json/` while `?rest_route=` works |
+| T10 | S12 | inline | the local-only scheme exception: `hostOf`/`isLoopbackSiteUrl`/`schemeFor`/`siteOrigin` in `wordpress-rest-base.ts` as the single definition every WordPress base is built from, `connect` accepts a loopback site address, plus `docker-compose.wordpress.yml`, `env.example` and the README recipe; 8 scheme tests + 1 connect test, RED observed by reverting the condition (`url_invalid`); live publish to the local container (`wpPostId` 5) and the live smoke — `3ddf90b`, smoke fix `fd1367b` |
 
 ## Log
 
@@ -290,3 +304,32 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   `force=true` so nothing is left on the owner's site. Every other spec fakes the transport, which is
   what keeps the suite offline but also means the HTTP shape was, until now, unproven against a real
   site. It posts a **draft** on purpose: a smoke must never publish to somebody's site.
+- **L17** (owner, 2026-12-05 → parent, 2026-12-06): "dale en local, asi pruebas cuanto quieras",
+  then "dame la url donde corres el docker de wordpress para ver lo que publicas, dame la url de la
+  publicacion tambien". The session that started this died mid-flight; the work resumed from the
+  working tree and the running container, not from chat history.
+  What it bought: a **real** end-to-end publish, not a fake transport. An article travelled
+  keywords → calendar → text → hero → approve → push over transport A and landed on the local
+  WordPress: `wpPostId` 5, `PUBLISHED`, `http://localhost:8090/cocinas-luminosas-en-santiago-de-chile/`.
+  Doing that needed the site, and the site needed the scheme exception (S12): WordPress refuses
+  application passwords over plain http unless `WP_ENVIRONMENT_TYPE = 'local'`, and the app refuses
+  plain http unless the host is loopback **and** `WORDPRESS_ALLOW_INSECURE=1` — deliberately two
+  independent halves, so neither can send a customer's site to cleartext.
+  Two defects the live run found that no offline spec could:
+  (a) **the smoke's flag was decorative.** `WP_SMOKE_INSECURE=1` built a local `base` string while
+  the transport took its scheme from `WORDPRESS_ALLOW_INSECURE`; the smoke called `https://localhost:8090`
+  and reported `wp_unreachable` against a site that answered perfectly. Fixed in `fd1367b`: it flips
+  the variable the app reads and resolves its read-back/cleanup base through `resolveRestStyle`, so
+  it follows whichever REST style the site serves. An offline suite is green either way — that is
+  the whole argument for one gated smoke against a real site.
+  (b) **`docker compose run` recreates the site container** when it does not see the same
+  `WORDPRESS_PORT`, and this machine's 8080 belongs to another process, so the recreated container
+  came up with no published port at all and the site went silent (curl 000) with the post still in
+  the volume. Documented in the README: export the port once.
+  Verification observed on the final tree: unit **192/193** (the one skip is the live smoke, by
+  design), e2e **2/2**, `nest build` and `oxlint` clean, the live smoke **1/1** green against the
+  container with a throwaway application password that was revoked afterwards and no post left
+  behind. Test-hygiene note for whoever runs this next: a crashed vitest worker leaves `PENDING`
+  `jobs` rows, and the next `jobs.spec.ts` claim takes them — "expected X to be Y" is residue, not a
+  regression; the queue is global and the spec assumes it starts empty.
+`devconcept.cl` stays **production**: the local container is the only place this slice writes.
