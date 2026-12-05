@@ -1,11 +1,21 @@
-import { Controller, Get, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard.js';
 import { WebsiteGuard } from '../common/guards/website.guard.js';
 import { CurrentUser, CurrentWebsite } from '../common/decorators/current-user.decorator.js';
 import type { Website } from '../prisma/generated/client.js';
 import { ArticlesService } from './articles.service.js';
-import { ArticleQueryDto } from './articles.dto.js';
+import { ArticleQueryDto, UpdateArticleDto } from './articles.dto.js';
 
 /**
  * The article reads plus the two editorial actions. Same two guard layers as `PlanController`:
@@ -41,6 +51,20 @@ export class ArticlesController {
   @ApiOperation({ summary: 'One article with its body, jsonld and revision count' })
   detail(@CurrentWebsite() website: Website, @Param('articleId') articleId: string) {
     return this.articles.detail(website.id, articleId);
+  }
+
+  @Patch(':websiteId/articles/:articleId')
+  @UseGuards(JwtAuthGuard, WebsiteGuard)
+  @ApiOperation({
+    summary:
+      'Edit an article — title, body, metaTitle, metaDescription or slug — keeping its status, approval trail and provenance',
+  })
+  edit(
+    @CurrentWebsite() website: Website,
+    @Param('articleId') articleId: string,
+    @Body() dto: UpdateArticleDto,
+  ) {
+    return this.articles.edit(website.id, articleId, dto);
   }
 
   @Post(':websiteId/articles/:articleId/approve')

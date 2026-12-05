@@ -24,8 +24,14 @@ import {
   articleStatusOf,
 } from '../plan/plan-status.js';
 import { PROMPT_VERSION } from '../text/text-provider.js';
+import {
+  META_DESCRIPTION_MAX_LENGTH,
+  META_TITLE_MAX_LENGTH,
+  SLUG_PATTERN,
+  articleWordCount,
+} from '../text/article.js';
 import { articleContentHash } from './content-hash.js';
-import type { ArticleQueryDto } from './articles.dto.js';
+import type { ArticleQueryDto, UpdateArticleDto } from './articles.dto.js';
 import type {
   ArticleDetailDto,
   ArticleJobAcceptedDto,
@@ -126,6 +132,129 @@ export class ArticlesService {
       approvedById: row.approvedById,
       approvedAt: this.iso(row.approvedAt),
       revisionCount: row._count.revisions,
+    };
+  }
+
+  /**
+   * `PATCH /articles/:articleId`: the editor's save (S10). It changes text and metadata and nothing
+   * else — an edit is not an approval, a re-attribution or a publication.
+   *
+   * So the write below names only the five editable columns. `status`, the approval trail
+   * (`approvedById`/`approvedAt`), provenance (`model`/`promptVersion`), `wpPostId`/`publishedAt`,
+   * `heroAssetId` and `planItemId` are never set here, and none of them is on the DTO either: the
+   * global pipe refuses a body that carries one. A published article therefore stays published, and
+   * the site keeps the previous body until the next `publish` upserts it (L14(c)).
+   *
+   * S5's rules deliberately do **not** apply: the word range, the required headings and the keyword
+   * requirement are the generator's contract. Applying them here would make the save button unable
+   * to save a paragraph an editor shortened.
+   */
+  async edit(
+    websiteId: string,
+    articleId: string,
+    dto: UpdateArticleDto,
+  ): Promise<ArticleDetailDto> {
+    // `findFirst` with both keys, exactly like `detail`: another site's article is a 404 and never
+    // a cross-tenant write.
+    const article = await this.prisma.article.findFirst({
+      where: { id: articleId, websiteId },
+      select: { id: true },
+    });
+    if (!article) throw articleNotFound();
+
+    const data = await this.editData(websiteId, article, dto);
+
+    await this.prisma.article.update({ where: { id: article.id }, data });
+
+    // The detail read after the write: the client gets the same shape the GET serves.
+    return this.detail(websiteId, articleId);
+  }
+
+  /**
+   * The validated columns of one patch. Every rule is checked before anything is written, so a
+   * rejected field leaves the whole row untouched instead of half-saved.
+   */
+  private async editData(
+    websiteId: string,
+    article: { id: string },
+    dto: UpdateArticleDto,
+  ): Promise<Prisma.ArticleUpdateInput> {
+    const { title, bodyHtml, metaTitle, metaDescription, slug } = dto;
+
+    // `undefined` is "not in the patch"; an empty string is present and therefore validated — that
+    // distinction is what makes a stale form answer `article_title_invalid` instead of silence.
+    if (
+      title === undefined &&
+      bodyHtml === undefined &&
+      metaTitle === undefined &&
+      metaDescription === undefined &&
+      slug === undefined
+    ) {
+      throw new BadRequestException({
+        code: 'article_patch_empty',
+        message:
+          'At least one of `title`, `bodyHtml`, `metaTitle`, `metaDescription` or `slug` is required.',
+      });
+    }
+
+    if (title !== undefined && title.trim() === '') {
+      throw new BadRequestException({
+        code: 'article_title_invalid',
+        message: '`title` must be a non-empty string.',
+      });
+    }
+
+    if (bodyHtml !== undefined && bodyHtml.trim() === '') {
+      throw new BadRequestException({
+        code: 'article_body_invalid',
+        message: '`bodyHtml` must be a non-empty string.',
+      });
+    }
+
+    if (metaTitle !== undefined && metaTitle.length > META_TITLE_MAX_LENGTH) {
+      throw new BadRequestException({
+        code: 'article_meta_title_invalid',
+        message: `\`metaTitle\` is ${metaTitle.length} characters, the limit is ${META_TITLE_MAX_LENGTH}.`,
+      });
+    }
+
+    if (metaDescription !== undefined && metaDescription.length > META_DESCRIPTION_MAX_LENGTH) {
+      throw new BadRequestException({
+        code: 'article_meta_description_invalid',
+        message: `\`metaDescription\` is ${metaDescription.length} characters, the limit is ${META_DESCRIPTION_MAX_LENGTH}.`,
+      });
+    }
+
+    if (slug !== undefined) {
+      // S5's own rule, not a copy of it: one definition of "lowercase kebab-case" for the generator
+      // and the editor alike.
+      if (!SLUG_PATTERN.test(slug)) {
+        throw new BadRequestException({
+          code: 'article_slug_invalid',
+          message: `slug "${slug}" is not lowercase kebab-case (a-z, 0-9 and single hyphens)`,
+        });
+      }
+
+      // `@@unique([websiteId, slug])` said out loud. `NOT: { id }` is what lets an article save its
+      // own slug; narrowing to `websiteId` is what keeps another site's slug out of the way.
+      const taken = await this.prisma.article.findFirst({
+        where: { websiteId, slug, NOT: { id: article.id } },
+        select: { id: true },
+      });
+      if (taken) {
+        throw new ConflictException({
+          code: 'article_slug_taken',
+          message: 'Another article of this website already uses that `slug`.',
+        });
+      }
+    }
+
+    return {
+      ...(title === undefined ? {} : { title }),
+      ...(bodyHtml === undefined ? {} : { bodyHtml, wordCount: articleWordCount(bodyHtml) }),
+      ...(metaTitle === undefined ? {} : { metaTitle }),
+      ...(metaDescription === undefined ? {} : { metaDescription }),
+      ...(slug === undefined ? {} : { slug }),
     };
   }
 
