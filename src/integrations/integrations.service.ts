@@ -9,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import type { Integration } from '../prisma/generated/client.js';
 import { Prisma, IntegrationKind, IntegrationStatus, Role } from '../prisma/generated/client.js';
 import { decryptCredentials, encryptCredentials } from './crypto.js';
+import { appendQuery, restBaseUrl, resolveRestStyle } from './wordpress-rest-base.js';
 import type { ConnectIntegrationDto } from './dto/integration.dto.js';
 
 /** Roles allowed to mutate an integration. EDITOR reads the list only. */
@@ -125,9 +126,14 @@ export class IntegrationsService {
   }
 
   /**
-   * The validation ping (transport A): a plain HTTPS call to the WordPress REST first endpoint
+   * The validation ping (transport A): a plain HTTPS call to the WordPress REST `users/me` endpoint
    * with Basic auth. Reachable failures are mapped to `ok:false` — they must never bubble up as
    * a 500, because a bad application password is a normal, expected user situation.
+   *
+   * The REST base comes from the same discovery the publishing transport uses (S11), so a site that
+   * only answers `index.php?rest_route=` connects here too instead of failing as `wp_unreachable`
+   * for a routing reason. Discovery happens inside this `try`: a probe that times out or cannot
+   * reach the host is exactly the `wp_timeout`/`wp_unreachable` this method already reports.
    */
   async test(userId: string, websiteId: string, kindName: string): Promise<TestResult> {
     await this.assertAccess(userId, websiteId, true);
@@ -159,13 +165,16 @@ export class IntegrationsService {
     let reason = 'wp_unreachable';
 
     try {
-      const response = await fetch(`https://${siteUrl(meta)}/wp-json/wp/v2/users/me?context=edit`, {
+      const host = siteUrl(meta);
+      const timeoutMs = pingTimeoutMs();
+      const base = restBaseUrl(host, await resolveRestStyle(host, fetch, timeoutMs));
+      const response = await fetch(appendQuery(`${base}/users/me`, 'context=edit'), {
         headers: {
           Authorization: `Basic ${Buffer.from(
             `${String(credentials.username ?? '')}:${String(credentials.appPassword ?? '')}`,
           ).toString('base64')}`,
         },
-        signal: AbortSignal.timeout(pingTimeoutMs()),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       reason =

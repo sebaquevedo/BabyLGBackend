@@ -9,6 +9,8 @@
  * plugin, §WordPress connector) arrives.
  */
 
+import { appendQuery, restBaseUrl, resolveRestStyle } from '../integrations/wordpress-rest-base.js';
+
 /** The bare host `Integration.meta.url` stores, never a URL with a scheme or a path. */
 export interface WordPressCredentials {
   siteUrl: string;
@@ -74,10 +76,25 @@ export interface WordPressTransport {
  * (`status=any&context=edit`, which is what makes drafts visible too) and then a create or an
  * update. Both are idempotent from Citera's point of view, which is what lets the queue retry a
  * claim that died between the two calls.
+ *
+ * The REST base is **discovered per site before the first call** and then remembered (S11). The
+ * advertised `/{site}/wp-json/wp/v2` only answers where the server rewrites it; a site whose host
+ * does not — plain permalinks, a lost `.htaccess` — serves its web server's HTML 404 there while
+ * core's own fallback `/{site}/index.php?rest_route=/wp/v2` answers normally. Hardcoding `wp-json`
+ * made those sites unpublishable and blamed the credentials or the network for what is a routing
+ * difference. See `wordpress-rest-base.ts` for the rule, and in particular why the fallback triggers
+ * **only** on a 404 whose body is not WordPress JSON: a JSON 404 is WordPress refusing, and that
+ * refusal must surface as itself instead of being retried down another path.
  */
 export class FetchWordPressTransport implements WordPressTransport {
+  /**
+   * `fetchImpl` is the seam that keeps the discovery rule and the two-call upsert testable offline;
+   * production passes `globalThis.fetch` implicitly.
+   */
+  constructor(private readonly fetchImpl: typeof fetch = globalThis.fetch) {}
+
   async upsertPost(input: WordPressPostInput): Promise<WordPressPost> {
-    const base = `https://${input.credentials.siteUrl}/wp-json/wp/v2/posts`;
+    const base = `${await this.restBase(input.credentials.siteUrl, input.timeoutMs)}/posts`;
     const authorization = `Basic ${Buffer.from(
       `${input.credentials.username}:${input.credentials.appPassword}`,
     ).toString('base64')}`;
@@ -99,6 +116,19 @@ export class FetchWordPressTransport implements WordPressTransport {
     return toPost(raw);
   }
 
+  /**
+   * The site's REST base, resolved once and remembered, in the form the site actually answers.
+   * A discovery failure is a network failure — a timeout or an unreachable host — so it maps to the
+   * same two codes as a failed request, never into a silent choice of path.
+   */
+  private async restBase(siteUrl: string, timeoutMs: number): Promise<string> {
+    try {
+      return restBaseUrl(siteUrl, await resolveRestStyle(siteUrl, this.fetchImpl, timeoutMs));
+    } catch (error) {
+      throw networkError(error, timeoutMs);
+    }
+  }
+
   /** The post WordPress already stores under this slug, or null when there is none. */
   private async findBySlug(
     base: string,
@@ -106,7 +136,10 @@ export class FetchWordPressTransport implements WordPressTransport {
     authorization: string,
   ): Promise<number | null> {
     // `status=any` needs `context=edit`; without it core refuses the query outright.
-    const url = `${base}?slug=${encodeURIComponent(input.slug)}&status=any&context=edit&per_page=1`;
+    const url = appendQuery(
+      base,
+      `slug=${encodeURIComponent(input.slug)}&status=any&context=edit&per_page=1`,
+    );
     const found = await this.send(url, 'GET', null, authorization, input.timeoutMs);
 
     if (!Array.isArray(found)) {
@@ -129,7 +162,7 @@ export class FetchWordPressTransport implements WordPressTransport {
   ): Promise<unknown> {
     let response: Response;
     try {
-      response = await fetch(url, {
+      response = await this.fetchImpl(url, {
         method,
         headers: {
           Authorization: authorization,
@@ -140,13 +173,7 @@ export class FetchWordPressTransport implements WordPressTransport {
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
-      const name = (error as { name?: string })?.name;
-      throw new WordPressError(
-        name === 'TimeoutError' || name === 'AbortError' ? 'wp_timeout' : 'wp_unreachable',
-        name === 'TimeoutError' || name === 'AbortError'
-          ? `wordpress did not answer within ${timeoutMs} ms`
-          : 'wordpress is unreachable',
-      );
+      throw networkError(error, timeoutMs);
     }
 
     if (response.status === 401 || response.status === 403) {
@@ -170,6 +197,19 @@ export class FetchWordPressTransport implements WordPressTransport {
       throw new WordPressError('wp_rejected', 'wordpress answered with a body that is not JSON');
     }
   }
+}
+
+/**
+ * A request that never produced a WordPress answer: the same two codes whether the failure happened
+ * during discovery or during the call itself, because to the user they are the same fact.
+ */
+function networkError(error: unknown, timeoutMs: number): WordPressError {
+  const name = (error as { name?: string })?.name;
+  const timedOut = name === 'TimeoutError' || name === 'AbortError';
+  return new WordPressError(
+    timedOut ? 'wp_timeout' : 'wp_unreachable',
+    timedOut ? `wordpress did not answer within ${timeoutMs} ms` : 'wordpress is unreachable',
+  );
 }
 
 /** `date_gmt` is a naive instant ("2026-12-05T12:00:00"); `Date` parses it as UTC only with the Z. */

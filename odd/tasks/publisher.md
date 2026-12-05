@@ -66,6 +66,40 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   that fails typed as "provider not configured" instead of pretending to work), site health, AI
   visibility, socials, backlinks, billing, transport B (the `citera-connector` plugin), and any
   cadence the calendar does not ask for.
+- **S10 — the editor's save (`PATCH /articles/:articleId`).** The contract's table names the route
+  and the fields ("title, body, meta fields") and nothing else, so the rules are fixed here:
+  - **What it may change:** `title`, `bodyHtml`, `metaTitle`, `metaDescription`, `slug`. At least one
+    of them, otherwise `400 article_patch_empty`.
+  - **What it may never change:** `status`, the approval trail (`approvedById`/`approvedAt`),
+    provenance (`model`/`promptVersion`), `wpPostId`/`publishedAt`, `heroAssetId` and `planItemId`.
+    An edit is an edit, not an approval, a re-attribution or a publication.
+  - **Shapes:** `title` non-empty after trim (`400 article_title_invalid`), `bodyHtml` non-empty
+    (`400 article_body_invalid`), `slug` lowercase kebab-case (the same rule and the same message
+    family as S5's slug check) and unique per website (`409 article_slug_taken`, which is
+    `@@unique([websiteId, slug])` said out loud instead of surfacing a Prisma error). `metaTitle`
+    and `metaDescription` reuse `META_TITLE_MAX_LENGTH`/`META_DESCRIPTION_MAX_LENGTH` from
+    `src/text/article.ts` — one definition, never a second copy of the numbers.
+  - **`wordCount` is recomputed** with `articleWordCount()` whenever `bodyHtml` changes: a stored
+    count that no longer matches the text is a lie the list column shows.
+  - **The S5 rules do not apply.** Word range, required headings and "the keyword must appear" are
+    the *generator's* contract: an editor must be able to shorten a paragraph or rename a heading.
+    Applying S5 here would make the save button unable to save.
+  - **A published article stays published.** The site keeps the previous body until the next
+    `publish` upserts it (same consequence as a regenerate, L14(c)); reverting to `review` on an
+    edit would hide a live post from the dashboard.
+  - **Response:** `200` with the article detail, the same shape `GET /articles/:articleId` serves.
+- **S11 — the REST base is discovered, not assumed** (found against `devconcept.cl`, 2026-12-05).
+  WordPress advertises `/{site}/wp-json/` as its REST root, but that path only answers when the
+  server rewrites it: with plain permalinks — or a host whose `.htaccess` lost the rule — Apache
+  answers its own HTML 404 while WordPress's own fallback (`/index.php?rest_route=/wp/v2/...`)
+  works. A transport that hardcodes `wp-json` cannot connect to those sites at all, and the failure
+  is misattributed (`wp_unreachable` although the credentials are perfect).
+  Rules: the transport resolves the base **per site** before its first call and remembers it; it
+  falls back to the query form only when the pretty path answered **404 with a non-JSON body**, which
+  is "the server did not route this", never when WordPress itself answered (a JSON error carries a
+  `code` and is a real refusal to surface). The same resolver serves `IntegrationsService`'s
+  connect/test ping, so a site either connects and publishes or fails for a reason that is true.
+  `fetch` is injectable so both paths are tested offline.
 
 ## Tasks
 
@@ -79,6 +113,8 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T5b | S2, S5, S6, S7 | inline | `POST /plan/:itemId/generate` (202, key `writing:<planItemId>:<promptVersion>`, repeat rules: no-op while pending, re-arm when failed, `409 writing_already_done`) + the `writing` handler (brief → text → `validateArticle` **before** the hero → `ImageProvider` → `AssetsService` → `Article` PENDING_REVIEW → plan item READY → `ARTICLE_DRAFTED` activity) + `Article.heroAssetId` relation + `JobQueue.retry` + `JobRunner` wired in `AppModule`; 11 HTTP/pipeline tests + 1 queue test, `fileParallelism: false` because the queue is global — commit `af3da6d` |
 | T6 | S2, S7 | inline | `POST /articles/:articleId/approve` (DRAFT or PENDING_REVIEW → APPROVED with `approvedById`/`approvedAt`, `409 article_not_reviewable`) + `POST /articles/:articleId/publish` (202 `{articleId, jobId}`, key `publishing:<articleId>:<contentHash>`, `409 article_not_approved` / `409 not_connected`) + the `publishing` handler (transport-A envelope decrypted, upsert by slug, `wpPostId`/`publishedAt`, `ARTICLE_PUBLISHED`) + `autoPublish` branch in the writing handler; `WORDPRESS_TRANSPORT` seam (fetch impl + injectable token); 12 route/handler tests + 1 autoPublish test — `02690bc`, `af2fea0` |
 | T7 | S2 | worker | `regenerate` (202 `{articleId, jobId}`, key `writing:<planItemId>:<promptVersion>+rev<n>`, payload `reason: 'regenerate'`, `409 article_not_regenerable`) + `GET /revisions` (`{data:[{id, reason, bodyHtml, createdAt}]}`, replaced body, newest first) + the handler keeps the replaced body as an `ArticleRevision` before it overwrites; 6 HTTP/pipeline tests, RED observed with the routes removed (6/6 failed) — see L15 |
+| T8 | S2, S10 | worker | `PATCH /articles/:articleId`: the editor's save (`title`, `bodyHtml`, `metaTitle`, `metaDescription`, `slug`), `wordCount` recomputed, S5 rules deliberately not applied, `409 article_slug_taken`, status/approval/provenance/`wpPostId` untouched; on branch `feat/article-editor-save`, stacked on PR #2 |
+| T9 | S11 | worker | REST base resolution per site (`wp-json` → `index.php?rest_route=` only on a 404 that is not JSON), cached per site, shared with `IntegrationsService`'s connect/test ping, injectable `fetch`; tests offline. Found because `devconcept.cl` answers Apache's HTML 404 on `/wp-json/` while `?rest_route=` works |
 
 ## Log
 

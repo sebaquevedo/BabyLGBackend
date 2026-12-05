@@ -262,8 +262,15 @@ describe('IntegrationsService — /websites/:id/integrations', () => {
 
       expect(response.ok).toBe(true);
       expect(response.latencyMs).toBeGreaterThanOrEqual(0);
-      // The ping went to the normalised stored url with Basic auth.
-      const [calledUrl, calledInit] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+      // The ping went to the normalised stored url with Basic auth. Call index 0 is the S11
+      // discovery probe (it resolves the REST base once per site), so the ping is found by URL
+      // instead of by position.
+      expect(String((fetchSpy.mock.calls[0] as unknown as [string])[0])).toContain(
+        '/wp-json/wp/v2/posts?per_page=1',
+      );
+      const [calledUrl, calledInit] = fetchSpy.mock.calls.find(([url]) =>
+        String(url).includes('/users/me'),
+      ) as unknown as [string, RequestInit];
       expect(calledUrl).toBe('https://kinesilk.cl/wp-json/wp/v2/users/me?context=edit');
       expect((calledInit.headers as Record<string, string>).Authorization).toBe(
         `Basic ${Buffer.from('oli:wp secret 1234').toString('base64')}`,
