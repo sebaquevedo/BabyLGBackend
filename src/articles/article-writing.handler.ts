@@ -20,7 +20,9 @@ import {
   type TextProvider,
 } from '../text/text-provider.js';
 import { validateArticle, type ValidatedArticle } from '../text/article.js';
+import { JOB_QUEUE, publishingKey, type JobQueue } from '../jobs/job-queue.js';
 import type { JobHandler } from '../jobs/job-runner.service.js';
+import { articleContentHash } from './content-hash.js';
 
 /**
  * The article length the prompt contract asks for. `docs/provider-evaluation.md` §1 names a
@@ -63,9 +65,10 @@ export class WritingError extends Error {
  * `@@unique([websiteId, slug])` is what that protects — a blind create would fail the retry on the
  * second attempt, after paying for the draft twice.
  *
- * S7's `autoPublish` branch is **not** here on purpose: publishing needs the transport-A push, which
- * is T6. Until that handler exists, every generated article lands in `PENDING_REVIEW`, which is what
- * the contract says for the default (`autoPublish = false`) and never silently publishes.
+ * S7's `autoPublish` branch lives here as the *enqueue*, not as a push: when the site publishes
+ * without a human, the drafted article is approved with `approvedById = null` and a `publishing` job
+ * is queued under the contract's content-hash key. The push itself belongs to the `publishing`
+ * handler, so a failed push never turns into a half-written article in this one.
  */
 @Injectable()
 export class ArticleWritingHandler implements JobHandler {
@@ -76,6 +79,7 @@ export class ArticleWritingHandler implements JobHandler {
     @Inject(TEXT_PROVIDER) private readonly text: TextProvider,
     @Inject(IMAGE_PROVIDER) private readonly images: ImageProvider,
     private readonly assets: AssetsService,
+    @Inject(JOB_QUEUE) private readonly queue: JobQueue,
   ) {}
 
   async handle(job: Job): Promise<void> {
@@ -128,11 +132,17 @@ export class ArticleWritingHandler implements JobHandler {
       });
 
       const asset = await this.storeHero(job.websiteId, article);
-      await this.saveArticle(job.websiteId, item.id, article, generated, asset.id);
+      const saved = await this.saveArticle(job.websiteId, item.id, article, generated, asset.id);
       await this.prisma.contentPlanItem.update({
         where: { id: item.id },
         data: { status: PlanItemStatus.READY },
       });
+
+      // S7: `autoPublish` on means this site publishes without a human, so the article is approved by
+      // the queue itself and the push is enqueued right here. Off (the default) leaves it in review.
+      if (item.website.autoPublish) {
+        await this.queuePublish(job.websiteId, saved);
+      }
 
       await this.prisma.activityLog.create({
         data: {
@@ -216,6 +226,32 @@ export class ArticleWritingHandler implements JobHandler {
 
     return this.prisma.article.create({
       data: { websiteId, planItemId, ...fields },
+    });
+  }
+
+  /**
+   * The `autoPublish` path of S7: approve and enqueue in one step. `approvedById` stays null and
+   * `approvedAt` records the moment, which is exactly what the Overview's provenance documents for
+   * an article that went out with nobody clicking approve.
+   *
+   * The push is enqueued even when no integration is connected: the failure then shows up in the
+   * activity feed as a `FAILED` row naming `not_connected`, which is more honest than an article
+   * that silently never went out.
+   */
+  private async queuePublish(
+    websiteId: string,
+    article: { id: string; slug: string; title: string; bodyHtml: string },
+  ): Promise<void> {
+    const approved = await this.prisma.article.update({
+      where: { id: article.id },
+      data: { status: ArticleStatus.APPROVED, approvedAt: new Date() },
+    });
+
+    await this.queue.enqueue({
+      websiteId,
+      kind: JobKind.PUBLISHING,
+      idempotencyKey: publishingKey(approved.id, articleContentHash(approved)),
+      payload: { articleId: approved.id },
     });
   }
 

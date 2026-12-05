@@ -5,7 +5,17 @@ import request from 'supertest';
 import { ArticlesModule } from './articles.module.js';
 import { PlanModule } from '../plan/plan.module.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { JOB_HANDLERS, JobRunner, type JobHandler } from '../jobs/job-runner.service.js';
+import { JOB_QUEUE, type JobQueue } from '../jobs/job-queue.js';
+import { encryptCredentials } from '../integrations/crypto.js';
 import { articleContentHash } from './content-hash.js';
+import {
+  WORDPRESS_TRANSPORT,
+  WordPressError,
+  type WordPressPost,
+  type WordPressPostInput,
+  type WordPressTransport,
+} from './wordpress.transport.js';
 import {
   ArticleStatus,
   IntegrationKind,
@@ -24,13 +34,50 @@ import {
  * assert. Draining the `publishing` job is the next spec's business.
  */
 process.env.JWT_ACCESS_SECRET ??= 'test-access-secret';
+// The credential envelope is real AES-GCM: the handler opens it with this key, so the test owns both
+// halves instead of depending on whether the machine's `.env` happens to define one.
+process.env.CREDENTIALS_ENCRYPTION_KEY ??= '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
 
 const TAG = '@article-publishing.test.citera.local';
+
+/**
+ * The seam, faked: it records what the handler asked WordPress to do and answers with a post. No
+ * test in this file reaches the network, which is the point of the transport being a token.
+ */
+class FakeWordPress implements WordPressTransport {
+  readonly calls: WordPressPostInput[] = [];
+
+  outcome: WordPressPost | Error = {
+    id: 4242,
+    slug: '',
+    status: 'publish',
+    publishedAt: new Date('2026-12-05T12:00:00.000Z'),
+  };
+
+  reset(): void {
+    this.calls.length = 0;
+    this.outcome = {
+      id: 4242,
+      slug: '',
+      status: 'publish',
+      publishedAt: new Date('2026-12-05T12:00:00.000Z'),
+    };
+  }
+
+  async upsertPost(input: WordPressPostInput): Promise<WordPressPost> {
+    this.calls.push(input);
+    if (this.outcome instanceof Error) throw this.outcome;
+    return { ...this.outcome, slug: input.slug };
+  }
+}
 
 describe('ArticlesController — approve and the publish enqueue', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let jwt: JwtService;
+  let queue: JobQueue;
+  let wordpress: FakeWordPress;
+  let runner: JobRunner;
 
   let owner: { id: string; email: string };
   let foreign: { id: string; email: string };
@@ -41,6 +88,12 @@ describe('ArticlesController — approve and the publish enqueue', () => {
   let foreignSite: string;
   /** An owned site with no WordPress integration at all. */
   let unconnectedSite: string;
+  /** A connected site of its own, so the push cases never inherit the enqueue cases' queued jobs. */
+  let pushSite: string;
+  /** Connected, with `wpDefaults.defaultStatus = 'draft'`: the push lands but must not go live. */
+  let draftSite: string;
+  /** Connected on record, disconnected by the time the job runs. */
+  let staleSite: string;
 
   let draftArticle: string;
   let publishedArticle: string;
@@ -79,9 +132,14 @@ describe('ArticlesController — approve and the publish enqueue', () => {
     });
 
   beforeAll(async () => {
+    wordpress = new FakeWordPress();
+
     const moduleRef = await Test.createTestingModule({
       imports: [PlanModule, ArticlesModule],
-    }).compile();
+    })
+      .overrideProvider(WORDPRESS_TRANSPORT)
+      .useValue(wordpress)
+      .compile();
 
     app = moduleRef.createNestApplication();
     app.useGlobalPipes(
@@ -93,6 +151,9 @@ describe('ArticlesController — approve and the publish enqueue', () => {
 
     prisma = app.get(PrismaService);
     jwt = app.get(JwtService);
+    queue = app.get<JobQueue>(JOB_QUEUE);
+    // `pollMs: 0`: no timer, one drain per assertion, same claim and same terminal-failure rule.
+    runner = new JobRunner(queue, prisma, app.get<JobHandler[]>(JOB_HANDLERS), { pollMs: 0 });
 
     const ownerRow = await prisma.user.create({
       data: { email: `pub-owner-${stamp}${TAG}`, name: 'Pub Owner', passwordHash: 'scrypt$x$y' },
@@ -134,19 +195,35 @@ describe('ArticlesController — approve and the publish enqueue', () => {
 
     site = await makeSite(account.id, 'conectado');
     unconnectedSite = await makeSite(account.id, 'sinintegrar');
+    pushSite = await makeSite(account.id, 'push');
+    draftSite = await makeSite(account.id, 'borrador');
+    staleSite = await makeSite(account.id, 'desconectado');
     foreignSite = await makeSite(foreignAccount.id, 'ajeno');
 
-    // Transport A on record: the envelope is opaque to this spec, which never decrypts it — the
-    // route only has to see a `CONNECTED` row with credentials in it.
-    await prisma.integration.create({
-      data: {
-        websiteId: site,
-        kind: IntegrationKind.WORDPRESS,
-        status: IntegrationStatus.CONNECTED,
-        credentials: 'sealed-envelope',
-        meta: { url: `pub-${stamp}.cl` },
-      },
+    const connect = async (websiteId: string, meta: Record<string, unknown>) =>
+      prisma.integration.create({
+        data: {
+          websiteId,
+          kind: IntegrationKind.WORDPRESS,
+          status: IntegrationStatus.CONNECTED,
+          // Transport A, sealed exactly the way `IntegrationsService` seals it.
+          credentials: encryptCredentials(
+            { mode: 'app-password', username: 'api-user', appPassword: 'api-pass' },
+            process.env.CREDENTIALS_ENCRYPTION_KEY!,
+          ),
+          meta,
+        },
+      });
+
+    // The route only has to see a `CONNECTED` row with credentials in it; the push cases below are
+    // the ones that make the handler actually open the envelope.
+    await connect(site, { url: `pub-${stamp}.cl` });
+    await connect(pushSite, { url: `pub-push-${stamp}.cl` });
+    await connect(draftSite, {
+      url: `pub-draft-${stamp}.cl`,
+      wpDefaults: { defaultStatus: 'draft' },
     });
+    await connect(staleSite, { url: `pub-stale-${stamp}.cl` });
 
     draftArticle = (await makeArticle(site, ArticleStatus.PENDING_REVIEW, `draft-${stamp}`)).id;
     publishedArticle = (await makeArticle(site, ArticleStatus.PUBLISHED, `live-${stamp}`)).id;
@@ -155,7 +232,11 @@ describe('ArticlesController — approve and the publish enqueue', () => {
   });
 
   afterAll(async () => {
-    await prisma.website.deleteMany({ where: { id: { in: [site, unconnectedSite, foreignSite] } } });
+    await prisma.website.deleteMany({
+      where: {
+        id: { in: [site, unconnectedSite, pushSite, draftSite, staleSite, foreignSite] },
+      },
+    });
     await prisma.user.deleteMany({ where: { email: { endsWith: TAG } } });
     await app.close();
   });
@@ -294,5 +375,180 @@ describe('ArticlesController — approve and the publish enqueue', () => {
     expect(job.status).toBe(JobStatus.PENDING);
     expect(job.attempts).toBe(0);
     expect(job.lastError).toBeNull();
+  });
+
+  describe('the publishing job', () => {
+    beforeEach(async () => {
+      // The enqueue cases above leave rows behind on purpose (asserting the row is the point). A
+      // drain claims *any* due row, so these cases start from a queue holding only what they create.
+      await prisma.job.deleteMany({
+        where: {
+          websiteId: {
+            in: [site, unconnectedSite, pushSite, draftSite, staleSite, foreignSite],
+          },
+        },
+      });
+      // Each case asserts the feed rows it causes, so it starts from a feed that holds none.
+      await prisma.activityLog.deleteMany({
+        where: {
+          websiteId: {
+            in: [site, unconnectedSite, pushSite, draftSite, staleSite, foreignSite],
+          },
+        },
+      });
+      wordpress.reset();
+    });
+
+    it('pushes the approved article and records the post in the row and in the feed', async () => {
+      const article = await makeArticle(pushSite, ArticleStatus.PENDING_REVIEW, `push-${stamp}`);
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'approve'))
+        .set('Authorization', bearer(owner))
+        .expect(200);
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+
+      const { processed, failed } = await runner.drain();
+      expect(processed).toBe(1);
+      expect(failed).toBe(0);
+
+      // What WordPress was asked for: the article's own text, over transport A, as a live post.
+      expect(wordpress.calls).toHaveLength(1);
+      expect(wordpress.calls[0]).toMatchObject({
+        credentials: {
+          siteUrl: `pub-push-${stamp}.cl`,
+          username: 'api-user',
+          appPassword: 'api-pass',
+        },
+        title: article.title,
+        slug: article.slug,
+        contentHtml: article.bodyHtml,
+        excerpt: article.metaDescription,
+        status: 'publish',
+      });
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.status).toBe(ArticleStatus.PUBLISHED);
+      expect(stored.wpPostId).toBe(4242);
+      expect(stored.publishedAt?.toISOString()).toBe('2026-12-05T12:00:00.000Z');
+
+      // The feed row the Overview renders, with the provenance it documents for a human approval.
+      const feed = await prisma.activityLog.findFirst({
+        where: { websiteId: pushSite, kind: 'ARTICLE_PUBLISHED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(feed?.payload).toMatchObject({
+        articleId: article.id,
+        status: 'published',
+        wpPostId: 4242,
+        model: 'glm-4.6',
+        promptVersion: 'article-v3',
+        revisionCount: 0,
+        approvedBy: { id: owner.id, name: 'Pub Owner' },
+      });
+    });
+
+    it('honours a draft default and does not claim the article went live', async () => {
+      wordpress.outcome = { id: 5151, slug: '', status: 'draft', publishedAt: null };
+
+      const article = await makeArticle(draftSite, ArticleStatus.APPROVED, `borrador-${stamp}`);
+      await request(app.getHttpServer())
+        .post(url(draftSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+
+      await runner.drain();
+
+      expect(wordpress.calls[0]?.status).toBe('draft');
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      // The post id is recorded so a later publish updates that same post; the status is not a lie.
+      expect(stored.wpPostId).toBe(5151);
+      expect(stored.status).toBe(ArticleStatus.APPROVED);
+      expect(stored.publishedAt).toBeNull();
+
+      const feed = await prisma.activityLog.findFirst({
+        where: { websiteId: draftSite, kind: 'ARTICLE_PUBLISHED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(feed?.payload).toMatchObject({ status: 'draft', wpPostId: 5151 });
+    });
+
+    it('a rejected push leaves the article approved and names the reason in the feed', async () => {
+      wordpress.outcome = new WordPressError(
+        'wp_auth_failed',
+        'wordpress rejected the application password (HTTP 401)',
+        401,
+      );
+
+      const article = await makeArticle(pushSite, ArticleStatus.APPROVED, `rechazo-${stamp}`);
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+      // One attempt allowed: the first failure is already terminal, which is the case the feed shows.
+      await prisma.job.updateMany({
+        where: { websiteId: pushSite, kind: JobKind.PUBLISHING, status: JobStatus.PENDING },
+        data: { maxAttempts: 1 },
+      });
+
+      const { failed } = await runner.drain();
+      expect(failed).toBe(1);
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.status).toBe(ArticleStatus.APPROVED);
+      expect(stored.wpPostId).toBeNull();
+      expect(stored.publishedAt).toBeNull();
+
+      const job = await prisma.job.findFirstOrThrow({
+        where: { websiteId: pushSite, kind: JobKind.PUBLISHING },
+      });
+      expect(job.status).toBe(JobStatus.FAILED);
+      expect(job.lastError).toContain('wp_auth_failed');
+
+      const failure = await prisma.activityLog.findFirst({
+        where: { websiteId: pushSite, kind: 'FAILED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(failure?.payload).toMatchObject({ jobKind: 'PUBLISHING' });
+      expect((failure?.payload as { error?: string } | null)?.error ?? '').toContain(
+        'wp_auth_failed',
+      );
+      // A rejected push is a failed attempt, never an `article_published` event.
+      expect(
+        await prisma.activityLog.count({
+          where: { websiteId: pushSite, kind: 'ARTICLE_PUBLISHED' },
+        }),
+      ).toBe(0);
+    });
+
+    it('refuses the push when the site was disconnected before the job ran', async () => {
+      const article = await makeArticle(staleSite, ArticleStatus.APPROVED, `desconectado-${stamp}`);
+      await queue.enqueue({
+        websiteId: staleSite,
+        kind: JobKind.PUBLISHING,
+        idempotencyKey: `publishing:${article.id}:${articleContentHash(article)}`,
+        payload: { articleId: article.id },
+      });
+      await prisma.integration.deleteMany({ where: { websiteId: staleSite } });
+      await prisma.job.updateMany({ where: { websiteId: staleSite }, data: { maxAttempts: 1 } });
+
+      await runner.drain();
+
+      // Nothing was sent: the handler refuses before it reads a credential it does not have.
+      expect(wordpress.calls).toHaveLength(0);
+      const failure = await prisma.activityLog.findFirst({
+        where: { websiteId: staleSite, kind: 'FAILED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect((failure?.payload as { error?: string } | null)?.error ?? '').toContain(
+        'not_connected',
+      );
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.status).toBe(ArticleStatus.APPROVED);
+      expect(stored.wpPostId).toBeNull();
+    });
   });
 });

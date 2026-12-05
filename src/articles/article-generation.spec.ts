@@ -8,6 +8,13 @@ import { ASSET_STORAGE } from '../assets/asset-storage.js';
 import { FakeAssetStorage } from '../assets/providers/fake.asset-storage.js';
 import { JOB_HANDLERS, JobRunner, type JobHandler } from '../jobs/job-runner.service.js';
 import { JOB_QUEUE, type JobQueue } from '../jobs/job-queue.js';
+import { encryptCredentials } from '../integrations/crypto.js';
+import {
+  WORDPRESS_TRANSPORT,
+  type WordPressPost,
+  type WordPressPostInput,
+  type WordPressTransport,
+} from './wordpress.transport.js';
 import {
   IMAGE_PROVIDER,
   type ImageProvider,
@@ -19,6 +26,8 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import {
   ArticleStatus,
   AssetKind,
+  IntegrationKind,
+  IntegrationStatus,
   JobKind,
   JobStatus,
   PlanItemStatus,
@@ -49,6 +58,7 @@ import { ARTICLE_WORD_RANGE } from './article-writing.handler.js';
  * other's work.
  */
 process.env.JWT_ACCESS_SECRET ??= 'test-access-secret';
+process.env.CREDENTIALS_ENCRYPTION_KEY ??= '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
 
 const TAG = '@generation.test.citera.local';
 const TZ = 'America/Santiago';
@@ -84,6 +94,24 @@ class CountingImageProvider implements ImageProvider {
   }
 }
 
+/**
+ * The WordPress seam, faked: the `autoPublish` rule ends in a push, and a push in a test must never
+ * reach a site. It records the posts it was asked for so the assertion can name them.
+ */
+class RecordingWordPress implements WordPressTransport {
+  readonly calls: WordPressPostInput[] = [];
+
+  async upsertPost(input: WordPressPostInput): Promise<WordPressPost> {
+    this.calls.push(input);
+    return {
+      id: 7001,
+      slug: input.slug,
+      status: input.status,
+      publishedAt: input.status === 'publish' ? new Date('2026-12-05T12:00:00.000Z') : null,
+    };
+  }
+}
+
 describe('POST /plan/:itemId/generate — the writing pipeline of one website', () => {
   let app: INestApplication;
   let prisma: PrismaService;
@@ -94,12 +122,15 @@ describe('POST /plan/:itemId/generate — the writing pipeline of one website', 
   const text = new ScriptedTextProvider();
   const images = new CountingImageProvider();
   const storage = new FakeAssetStorage();
+  const wordpress = new RecordingWordPress();
 
   let owner: { id: string; email: string };
   let foreign: { id: string; email: string };
 
   let site: string;
   let foreignSite: string;
+  /** The one site with `autoPublish` on: the push is part of its pipeline. */
+  let autoSite: string;
 
   /** Item with a keyword: the happy path, the idempotency rule and the 409. */
   let happyItem: string;
@@ -117,6 +148,8 @@ describe('POST /plan/:itemId/generate — the writing pipeline of one website', 
   let reusedItem: string;
   /** Another account's item: every tenancy assertion targets it. */
   let foreignItem: string;
+  /** Item of the `autoPublish` site. */
+  let autoItem: string;
 
   const bearer = (user: { id: string; email: string }): string =>
     'Bearer ' +
@@ -145,6 +178,8 @@ describe('POST /plan/:itemId/generate — the writing pipeline of one website', 
       .useValue(images)
       .overrideProvider(ASSET_STORAGE)
       .useValue(storage)
+      .overrideProvider(WORDPRESS_TRANSPORT)
+      .useValue(wordpress)
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -206,6 +241,31 @@ describe('POST /plan/:itemId/generate — the writing pipeline of one website', 
     site = own.id;
     foreignSite = other.id;
 
+    // S7's other branch: a site that publishes without a human. It needs a connected integration,
+    // because that is what the enqueued push reads its credentials from.
+    const auto = await prisma.website.create({
+      data: {
+        accountId: accountA.id,
+        name: 'Generation auto',
+        domain: `gen-auto-${stamp}.cl`,
+        timezone: TZ,
+        autoPublish: true,
+      },
+    });
+    autoSite = auto.id;
+    await prisma.integration.create({
+      data: {
+        websiteId: autoSite,
+        kind: IntegrationKind.WORDPRESS,
+        status: IntegrationStatus.CONNECTED,
+        credentials: encryptCredentials(
+          { mode: 'app-password', username: 'api-user', appPassword: 'api-pass' },
+          process.env.CREDENTIALS_ENCRYPTION_KEY!,
+        ),
+        meta: { url: `gen-auto-${stamp}.cl` },
+      },
+    });
+
     const item = async (
       websiteId: string,
       title: string | null,
@@ -234,12 +294,14 @@ describe('POST /plan/:itemId/generate — the writing pipeline of one website', 
     retryItem = await item(site, 'Reintento', `tema reintento ${stamp}`, '2026-03-15');
     reusedItem = await item(site, 'Reusado', `tema reusado ${stamp}`, '2026-03-16');
     foreignItem = await item(foreignSite, 'Ajeno', `tema ajeno ${stamp}`, '2026-03-17');
+    autoItem = await item(autoSite, 'Auto', `tema auto ${stamp}`, '2026-03-18');
   });
 
   beforeEach(() => {
     text.calls.length = 0;
     text.override = undefined;
     images.renders.length = 0;
+    wordpress.calls.length = 0;
   });
 
   afterAll(async () => {
@@ -505,5 +567,37 @@ describe('POST /plan/:itemId/generate — the writing pipeline of one website', 
     expect(rows[0].status).toBe(ArticleStatus.PENDING_REVIEW);
     expect(rows[0].bodyHtml).not.toBe('<p>borrador de un intento anterior</p>');
     expect(rows[0].heroAssetId).not.toBeNull();
+  });
+
+  it('S7 autoPublish approves the draft itself and pushes it without a human', async () => {
+    const accepted = await request(app.getHttpServer())
+      .post(generateUrl(autoSite, autoItem))
+      .set('Authorization', bearer(owner));
+    expect(accepted.status).toBe(202);
+
+    // One drain runs both jobs: the writing, and the publishing it enqueued on the way out.
+    await runner.drain();
+
+    const [article] = await articlesOf(autoItem);
+    expect(article.status).toBe(ArticleStatus.PUBLISHED);
+    expect(article.wpPostId).toBe(7001);
+    expect(article.publishedAt).not.toBeNull();
+    // Approved by the queue, not by a person: the contract's feed documents `approvedBy: null` for
+    // exactly this case, and `approvedAt` still records when.
+    expect(article.approvedById).toBeNull();
+    expect(article.approvedAt).not.toBeNull();
+
+    expect(wordpress.calls).toHaveLength(1);
+    expect(wordpress.calls[0]).toMatchObject({
+      slug: article.slug,
+      contentHtml: article.bodyHtml,
+      status: 'publish',
+    });
+
+    const feed = await prisma.activityLog.findFirst({
+      where: { websiteId: autoSite, kind: 'ARTICLE_PUBLISHED' },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(feed?.payload).toMatchObject({ status: 'published', approvedBy: null });
   });
 });
