@@ -1,0 +1,85 @@
+name: citera-wordpress
+
+# A local WordPress to publish against, in its own file on purpose: `docker-compose.yml` is the
+# application's own infrastructure and stays untouched, so `docker compose up -d` keeps meaning
+# "the app's Postgres, Redis and MinIO" and nothing else.
+#
+# Why this file exists at all: publishing over transport A needs a real WordPress that accepts an
+# application password. Core only accepts those over plain http when the site declares itself
+# `local` (WP_ENVIRONMENT_TYPE), which is why that constant is set below and why the app needs
+# WORDPRESS_ALLOW_INSECURE=1 (see env.example) to talk to it.
+#
+#   docker compose -f docker-compose.wordpress.yml up -d
+#   docker compose -f docker-compose.wordpress.yml run --rm cli wp core install ...
+#
+# Host port defaults to 8080 as documented; override it with WORDPRESS_PORT when something else
+# already holds 8080 (the same convention `docker-compose.yml` uses for POSTGRES_PORT).
+
+# One definition of the database triad and of the constants, shared by the web container and by
+# `wp`: wp-config.php reads WORDPRESS_CONFIG_EXTRA from the environment at request time, so a `wp`
+# run without it would see the site as `production` while Apache sees it as `local` — exactly the
+# difference that decides whether application passwords are allowed.
+x-wordpress-env: &wordpress-env
+  WORDPRESS_DB_HOST: db:3306
+  WORDPRESS_DB_NAME: wordpress
+  WORDPRESS_DB_USER: wordpress
+  WORDPRESS_DB_PASSWORD: wordpress
+  # `WP_ENVIRONMENT_TYPE = 'local'` is the one thing that makes application passwords work
+  # over plain http: outside a local environment core requires `is_ssl()` for them, so a
+  # password created here would be refused (and the app's connect ping would say
+  # wp_auth_failed although the credentials are right).
+  # WP_DEBUG is set through the image's own `WORDPRESS_DEBUG` knob below rather than repeated
+  # here: wp-config.php already defines it, and a second `define('WP_DEBUG', …)` in the extra
+  # emits "Constant WP_DEBUG already defined" on every `wp` run.
+  WORDPRESS_CONFIG_EXTRA: |
+    define('WP_ENVIRONMENT_TYPE', 'local');
+  WORDPRESS_DEBUG: ""
+
+services:
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      # Throwaway triad: this database only ever holds a disposable local WordPress.
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress
+      MARIADB_ROOT_PASSWORD: wordpress-root
+    volumes:
+      - wpdb:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  wordpress:
+    image: wordpress:6-apache
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${WORDPRESS_PORT:-8080}:80"
+    environment: *wordpress-env
+    volumes:
+      # Shared with `cli`: that is how `wp` sees the site the container is serving.
+      - wphtml:/var/www/html
+
+  # `wp` without installing anything on the host:
+  #   docker compose -f docker-compose.wordpress.yml run --rm cli post list
+  cli:
+    image: wordpress:cli
+    profiles: ["tools"]
+    depends_on:
+      - wordpress
+    # The wordpress image owns /var/www/html as www-data (uid 33); the wp-cli image runs as root
+    # by default and would leave root-owned files behind.
+    user: "33:33"
+    environment: *wordpress-env
+    volumes:
+      - wphtml:/var/www/html
+
+volumes:
+  wpdb:
+  wphtml:

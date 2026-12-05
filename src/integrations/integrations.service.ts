@@ -9,7 +9,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import type { Integration } from '../prisma/generated/client.js';
 import { Prisma, IntegrationKind, IntegrationStatus, Role } from '../prisma/generated/client.js';
 import { decryptCredentials, encryptCredentials } from './crypto.js';
-import { appendQuery, restBaseUrl, resolveRestStyle } from './wordpress-rest-base.js';
+import { appendQuery, isLoopbackSiteUrl, restBaseUrl, resolveRestStyle } from './wordpress-rest-base.js';
 import type { ConnectIntegrationDto } from './dto/integration.dto.js';
 
 /** Roles allowed to mutate an integration. EDITOR reads the list only. */
@@ -67,7 +67,11 @@ export class IntegrationsService {
     const kind = assertWordPressKind(kindName);
 
     const url = normalizeSiteUrl(dto.url ?? '');
-    if (!isBareDomain(url)) {
+    // A real site is a bare domain. A loopback address (`localhost:8080`, `127.0.0.1`) is not — it
+    // has no dot to speak of — and is accepted so a local WordPress can be connected to at all;
+    // `schemeFor` is what then decides it may only ever be reached over plain http when
+    // `WORDPRESS_ALLOW_INSECURE=1` says so for this machine, and never for a public host.
+    if (!isBareDomain(url) && !isLoopbackSiteUrl(url)) {
       throw badRequest('url_invalid', 'That does not look like a website URL.');
     }
 

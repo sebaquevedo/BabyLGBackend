@@ -145,6 +145,20 @@ describe('IntegrationsService — /websites/:id/integrations', () => {
       expect(await prisma.integration.count({ where: { websiteId } })).toBe(0);
     });
 
+    it('S12 accepts a loopback address as a site, which the bare-domain rule alone refuses', async () => {
+      const response = await service.connect(ownerId, websiteId, 'wordpress', {
+        ...connectPayload,
+        url: 'http://localhost:8090/',
+      });
+
+      // Stored in the same bare `host:port` shape the connector builds URLs from.
+      expect(response).toMatchObject({ url: 'localhost:8090', status: 'PENDING' });
+      const row = await prisma.integration.findUniqueOrThrow({
+        where: { websiteId_kind: { websiteId, kind: IntegrationKind.WORDPRESS } },
+      });
+      expect(row.meta).toMatchObject({ url: 'localhost:8090' });
+    });
+
     it('S6 unknown mode → 400 mode_invalid and nothing stored', async () => {
       await expectError(
         service.connect(ownerId, websiteId, 'wordpress', { ...connectPayload, mode: 'basic' }),

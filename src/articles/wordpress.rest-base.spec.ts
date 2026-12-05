@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resetRestStyleCache } from '../integrations/wordpress-rest-base.js';
+import {
+  hostOf,
+  isLoopbackSiteUrl,
+  resetRestStyleCache,
+  restBaseUrl,
+  schemeFor,
+  siteOrigin,
+} from '../integrations/wordpress-rest-base.js';
 import {
   FetchWordPressTransport,
   WordPressError,
@@ -255,5 +262,85 @@ describe('FetchWordPressTransport — REST base discovery (S11)', () => {
     expect(probeCalls()).toBe(1);
     // probe + (lookup, create) twice
     expect(calls).toHaveLength(5);
+  });
+});
+
+/**
+ * The other half of the same module: the scheme. `https` is what a connected site is, and plain
+ * `http` is allowed **only** for a loopback host when `WORDPRESS_ALLOW_INSECURE=1` explicitly asks
+ * for it — the point of the narrow exception is what it refuses. A production site cannot lose TLS
+ * by setting a variable, because the host decides, not the variable.
+ *
+ * The env object is passed in (never read from the process environment) so a case cannot leak into
+ * the next one and the suite stays independent of the developer's own settings.
+ */
+const INSECURE = { WORDPRESS_ALLOW_INSECURE: '1' };
+const OFF = {} as Record<string, string | undefined>;
+
+describe('schemeFor — the local-only insecure exception', () => {
+  it('uses http for localhost:8080 when WORDPRESS_ALLOW_INSECURE=1', () => {
+    expect(schemeFor('localhost:8080', INSECURE)).toBe('http');
+    expect(siteOrigin('localhost:8080', INSECURE)).toBe('http://localhost:8080');
+    expect(restBaseUrl('localhost:8080', 'pretty', INSECURE)).toBe(
+      'http://localhost:8080/wp-json/wp/v2',
+    );
+  });
+
+  it('uses http for 127.0.0.1 when WORDPRESS_ALLOW_INSECURE=1', () => {
+    expect(schemeFor('127.0.0.1', INSECURE)).toBe('http');
+    expect(restBaseUrl('127.0.0.1:8090', 'pretty', INSECURE)).toBe(
+      'http://127.0.0.1:8090/wp-json/wp/v2',
+    );
+  });
+
+  it('ignores the switch for a real host: midominio.cl stays on https', () => {
+    expect(schemeFor('midominio.cl', INSECURE)).toBe('https');
+    expect(siteOrigin('midominio.cl', INSECURE)).toBe('https://midominio.cl');
+    expect(restBaseUrl('midominio.cl', 'pretty', INSECURE)).toBe('https://midominio.cl/wp-json/wp/v2');
+  });
+
+  it('keeps localhost on https when the switch is unset', () => {
+    expect(schemeFor('localhost', OFF)).toBe('https');
+    expect(restBaseUrl('localhost:8080', 'pretty', OFF)).toBe(
+      'https://localhost:8080/wp-json/wp/v2',
+    );
+  });
+
+  it('treats only the exact value 1 as the switch being on', () => {
+    expect(schemeFor('localhost', { WORDPRESS_ALLOW_INSECURE: 'true' })).toBe('https');
+    expect(schemeFor('localhost', { WORDPRESS_ALLOW_INSECURE: '0' })).toBe('https');
+    expect(schemeFor('localhost', { WORDPRESS_ALLOW_INSECURE: '' })).toBe('https');
+  });
+
+  it('recognises the IPv6 loopback with and without brackets', () => {
+    expect(schemeFor('::1', INSECURE)).toBe('http');
+    expect(schemeFor('[::1]:8080', INSECURE)).toBe('http');
+    expect(siteOrigin('[::1]:8080', INSECURE)).toBe('http://[::1]:8080');
+  });
+
+  it('does not mistake a public host that merely starts with localhost for loopback', () => {
+    expect(schemeFor('localhost.example.com', INSECURE)).toBe('https');
+    expect(schemeFor('127.0.0.1.example.com', INSECURE)).toBe('https');
+  });
+});
+
+describe('isLoopbackSiteUrl / hostOf', () => {
+  it('splits the stored host from its port', () => {
+    expect(hostOf('localhost:8080')).toBe('localhost');
+    expect(hostOf('127.0.0.1:8090')).toBe('127.0.0.1');
+    expect(hostOf('midominio.cl')).toBe('midominio.cl');
+    expect(hostOf('[::1]:8080')).toBe('::1');
+    // A bare IPv6 literal carries several colons and no port.
+    expect(hostOf('::1')).toBe('::1');
+  });
+
+  it('is the single definition of "this can only be this machine"', () => {
+    expect(isLoopbackSiteUrl('localhost')).toBe(true);
+    expect(isLoopbackSiteUrl('localhost:8080')).toBe(true);
+    expect(isLoopbackSiteUrl('127.0.0.1:8090')).toBe(true);
+    expect(isLoopbackSiteUrl('::1')).toBe(true);
+    expect(isLoopbackSiteUrl('[::1]:8080')).toBe(true);
+    expect(isLoopbackSiteUrl('midominio.cl')).toBe(false);
+    expect(isLoopbackSiteUrl('localhost.example.com')).toBe(false);
   });
 });

@@ -57,6 +57,32 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
+## A WordPress to publish against (local only)
+
+Publishing goes to a real WordPress, so a disposable one lives in `docker-compose.wordpress.yml` —
+its own file on purpose, so `docker compose up -d` keeps meaning "this app's own infrastructure"
+and nothing else.
+
+```bash
+# http://localhost:8090. Export it once: every command below has to see the same value, because a
+# `run` that disagrees on the port recreates the site container on another one.
+$ export WORDPRESS_PORT=8090
+$ docker compose -f docker-compose.wordpress.yml up -d
+
+# first run only: install the site, then mint an application password for the connector
+$ docker compose -f docker-compose.wordpress.yml run --rm cli wp core install \
+    --url=http://localhost:8090 --title="Citera local" \
+    --admin_user=citera --admin_password=citera --admin_email=citera@example.com
+$ docker compose -f docker-compose.wordpress.yml run --rm cli wp user application-password create citera citera-local --porcelain
+```
+
+Connect it as `localhost:8090` with `WORDPRESS_ALLOW_INSECURE=1` set for this machine (see
+`env.example`). Both halves are deliberate and neither can reach a real site: WordPress only accepts
+application passwords over plain http when the site declares `WP_ENVIRONMENT_TYPE = 'local'` (the
+compose file sets it), and the app only allows plain http for a loopback host.
+
+Throwaway: `docker compose -f docker-compose.wordpress.yml down -v` erases the site and its database.
+
 ## Deployment
 
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
