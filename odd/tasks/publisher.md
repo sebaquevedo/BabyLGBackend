@@ -246,3 +246,11 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   WordPress, every route in S2 answered. What is still missing is owner input, not code:
   `GLM_BASE_URL`/`GLM_TEXT_MODEL`/`GLM_API_KEY`, `IMAGE_PROVIDER=comfyui`, and `PATCH
   /articles/:articleId` (the one route in the frozen table no task claimed — the editor's save).
+- **L16** (parent, 2026-12-05): `src/articles/wordpress.transport.smoke.spec.ts` — the only test that
+  talks to a **real** WordPress, skipped unless `WP_SMOKE_URL` + `WP_SMOKE_USER` +
+  `WP_SMOKE_APP_PASSWORD` are set (`WP_SMOKE_INSECURE=1` allows plain HTTP for a local container). It
+  proves the two calls core actually wants — lookup by slug (`status=any&context=edit`), then create
+  or update — and asserts the upsert returns the **same** post id, then deletes the post with
+  `force=true` so nothing is left on the owner's site. Every other spec fakes the transport, which is
+  what keeps the suite offline but also means the HTTP shape was, until now, unproven against a real
+  site. It posts a **draft** on purpose: a smoke must never publish to somebody's site.
