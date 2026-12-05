@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, afterAll, beforeAll } from 'vitest';
 import { FetchWordPressTransport } from './wordpress.transport.js';
+import { resolveRestStyle, restBaseUrl } from '../integrations/wordpress-rest-base.js';
 
 /**
  * The one test that talks to a **real** WordPress, and only when it is told where one is. It is the
@@ -17,8 +18,10 @@ import { FetchWordPressTransport } from './wordpress.transport.js';
  * ```
  *
  * `WP_SMOKE_URL` is the bare host the integration stores (`host` or `host:port`, no scheme), and
- * `WP_SMOKE_INSECURE=1` is the local-only escape hatch for a WordPress served over plain HTTP — the
- * transport builds `https://` because that is what a connected site is.
+ * `WP_SMOKE_INSECURE=1` is the local-only escape hatch for a WordPress served over plain HTTP. It
+ * sets `WORDPRESS_ALLOW_INSECURE` — the same variable the app reads — instead of keeping a scheme of
+ * its own, because the transport is what has to prove it can reach the site; a flag that only
+ * changed a local variable would leave the call under test on `https` and prove nothing.
  *
  * What it proves, in order: a post is created under a slug nobody has used; running the same slug
  * again **updates that post instead of creating a second one**; and both answers carry a real id and
@@ -32,6 +35,16 @@ const insecure = process.env.WP_SMOKE_INSECURE === '1';
 const configured = Boolean(siteUrl && username && appPassword);
 
 describe.skipIf(!configured)('FetchWordPressTransport — a live WordPress', () => {
+  // The transport takes its scheme from the same switch the app reads, so an insecure smoke turns
+  // that one on for the length of this file and puts it back afterwards.
+  beforeAll(() => {
+    if (insecure) process.env.WORDPRESS_ALLOW_INSECURE = '1';
+  });
+
+  afterAll(() => {
+    delete process.env.WORDPRESS_ALLOW_INSECURE;
+  });
+
   const credentials = {
     siteUrl: siteUrl ?? '',
     username: username ?? '',
@@ -41,7 +54,6 @@ describe.skipIf(!configured)('FetchWordPressTransport — a live WordPress', () 
   /** One slug per run: the smoke must never adopt a post it did not create. */
   const slug = `citera-smoke-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-  const base = `${insecure ? 'http' : 'https'}://${credentials.siteUrl}/wp-json/wp/v2`;
   const authorization = `Basic ${Buffer.from(
     `${credentials.username}:${credentials.appPassword}`,
   ).toString('base64')}`;
@@ -77,6 +89,13 @@ describe.skipIf(!configured)('FetchWordPressTransport — a live WordPress', () 
 
     // The upsert is the whole point: same slug, same post, no duplicate.
     expect(updated.id).toBe(created.id);
+
+    // The base the site actually answers, resolved by the production helper: the read-back and the
+    // cleanup must hit the same path the transport used, whichever style this site serves.
+    const base = restBaseUrl(
+      credentials.siteUrl,
+      await resolveRestStyle(credentials.siteUrl, fetch, 20_000),
+    );
 
     const stored = await fetch(`${base}/posts/${created.id}?context=edit`, {
       headers: { Authorization: authorization },
