@@ -75,8 +75,13 @@ export const META_DESCRIPTION_MAX_LENGTH = 160;
 /** The contract asks every article for at least two `<h2>`, matching the declared `headings`. */
 export const MIN_H2_COUNT = 2;
 
-/** Lowercase kebab-case: ASCII words joined by single hyphens, no leading or trailing hyphen. */
-const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/**
+ * Lowercase kebab-case: ASCII words joined by single hyphens, no leading or trailing hyphen.
+ *
+ * Exported because the rule has exactly one definition: the generator's validation below and the
+ * editor's save (S10) both refuse a slug this pattern rejects, and a second copy could drift.
+ */
+export const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 /**
  * Visible text of `bodyHtml`: tags dropped, the handful of entities a generated body actually uses

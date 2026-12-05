@@ -24,3 +24,40 @@ export class ArticleQueryDto {
   @IsString()
   to?: string;
 }
+
+/**
+ * The editor's save (S10): the five fields an edit may change, all optional and independent.
+ *
+ * Same split as `ArticleQueryDto`: the decorators check **types only**, because every rule the
+ * contract names has its own code and the service is what emits it — an empty title is
+ * `article_title_invalid`, a bad slug shape is `article_slug_invalid` and a taken slug is
+ * `article_slug_taken`. A decorator can only answer Nest's default validation body, so the rules
+ * live in the service and this class stays a shape.
+ *
+ * Nothing else is here on purpose: `status`, `approvedById`/`approvedAt`, `model`/`promptVersion`,
+ * `wpPostId`/`publishedAt`, `heroAssetId` and `planItemId` are not editable, and with
+ * `forbidNonWhitelisted` on the global pipe a body that carries one of them is refused outright.
+ */
+export class UpdateArticleDto {
+  @IsOptional()
+  @IsString()
+  title?: string;
+
+  /** The post body as HTML. Its `wordCount` is recomputed from it whenever it changes. */
+  @IsOptional()
+  @IsString()
+  bodyHtml?: string;
+
+  @IsOptional()
+  @IsString()
+  metaTitle?: string;
+
+  @IsOptional()
+  @IsString()
+  metaDescription?: string;
+
+  /** Lowercase kebab-case, unique inside the website (`@@unique([websiteId, slug])`). */
+  @IsOptional()
+  @IsString()
+  slug?: string;
+}
