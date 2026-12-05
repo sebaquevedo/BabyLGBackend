@@ -14,8 +14,9 @@ import { ArticleQueryDto } from './articles.dto.js';
  *
  * Declaration order matters next door: `GET /websites/:websiteId/articles/counts` lives on
  * `PlanController`, which is registered before this module, so `:articleId` must not match it. The
- * spec asserts that the counters still answer rather than 404. The two POST routes below cannot
- * collide with it anyway: `counts` is a GET, and both of them carry a second segment.
+ * spec asserts that the counters still answer rather than 404. The action routes below cannot
+ * collide with it anyway: `counts` is a GET, and every action carries a second segment
+ * (`approve`, `publish`, `regenerate`, `revisions`), so `:articleId` never claims one of them.
  */
 @ApiTags('articles')
 @ApiBearerAuth()
@@ -61,5 +62,23 @@ export class ArticlesController {
   @ApiOperation({ summary: 'Enqueue the WordPress push of an approved article' })
   publish(@CurrentWebsite() website: Website, @Param('articleId') articleId: string) {
     return this.articles.publish(website.id, articleId);
+  }
+
+  @Post(':websiteId/articles/:articleId/regenerate')
+  @HttpCode(202)
+  @UseGuards(JwtAuthGuard, WebsiteGuard)
+  @ApiOperation({
+    summary:
+      'Enqueue a redraft of an article, keeping its plan item and recording the replaced body as a revision',
+  })
+  regenerate(@CurrentWebsite() website: Website, @Param('articleId') articleId: string) {
+    return this.articles.regenerate(website.id, articleId);
+  }
+
+  @Get(':websiteId/articles/:articleId/revisions')
+  @UseGuards(JwtAuthGuard, WebsiteGuard)
+  @ApiOperation({ summary: 'The article bodies a redraft replaced, newest first' })
+  revisions(@CurrentWebsite() website: Website, @Param('articleId') articleId: string) {
+    return this.articles.revisions(website.id, articleId);
   }
 }

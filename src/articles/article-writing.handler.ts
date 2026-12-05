@@ -36,6 +36,11 @@ export const ARTICLE_WORD_RANGE = { minWords: 1200, maxWords: 2000 } as const;
 /** What the route stores in the job row; the key already names the plan item and the version. */
 export interface WritingJobPayload {
   planItemId: string;
+  /**
+   * Present only when the work is a redraft (`POST /articles/:id/regenerate`). It is what tells the
+   * handler to keep the body it is about to replace as a revision; a plain generate never sets it.
+   */
+  reason?: 'regenerate';
 }
 
 export type WritingFailureCode = 'plan_item_not_found' | 'plan_item_brief_missing';
@@ -84,6 +89,7 @@ export class ArticleWritingHandler implements JobHandler {
 
   async handle(job: Job): Promise<void> {
     const planItemId = this.planItemIdOf(job.payload);
+    const reason = this.reasonOf(job.payload);
 
     const item = await this.prisma.contentPlanItem.findFirst({
       where: { id: planItemId, websiteId: job.websiteId },
@@ -132,7 +138,14 @@ export class ArticleWritingHandler implements JobHandler {
       });
 
       const asset = await this.storeHero(job.websiteId, article);
-      const saved = await this.saveArticle(job.websiteId, item.id, article, generated, asset.id);
+      const saved = await this.saveArticle(
+        job.websiteId,
+        item.id,
+        article,
+        generated,
+        asset.id,
+        reason,
+      );
       await this.prisma.contentPlanItem.update({
         where: { id: item.id },
         data: { status: PlanItemStatus.READY },
@@ -201,6 +214,7 @@ export class ArticleWritingHandler implements JobHandler {
     article: ValidatedArticle,
     generated: GeneratedText,
     heroAssetId: string,
+    reason: 'regenerate' | null,
   ) {
     const fields = {
       title: article.title,
@@ -217,10 +231,18 @@ export class ArticleWritingHandler implements JobHandler {
 
     const existing = await this.prisma.article.findFirst({
       where: { websiteId, planItemId, promptVersion: generated.promptVersion },
-      select: { id: true },
+      select: { id: true, bodyHtml: true },
     });
 
     if (existing) {
+      // A redraft replaces a body the review may already hold, so the replaced text is kept as a
+      // revision before the row is overwritten (the revisions route serves it). Only a redraft does
+      // this: a retry of the same work replaces its own half-written attempt, which nobody read.
+      if (reason === 'regenerate') {
+        await this.prisma.articleRevision.create({
+          data: { articleId: existing.id, bodyHtml: existing.bodyHtml, reason: 'regenerate' },
+        });
+      }
       return this.prisma.article.update({ where: { id: existing.id }, data: fields });
     }
 
@@ -281,5 +303,12 @@ export class ArticleWritingHandler implements JobHandler {
       );
     }
     return value;
+  }
+
+  /** Only `regenerate` is a recognised reason; anything else is an ordinary draft. */
+  private reasonOf(payload: unknown): 'regenerate' | null {
+    return (payload as Partial<WritingJobPayload> | null)?.reason === 'regenerate'
+      ? 'regenerate'
+      : null;
   }
 }

@@ -11,10 +11,11 @@ import {
   IntegrationStatus,
   JobKind,
   JobStatus,
+  PlanItemStatus,
 } from '../prisma/generated/client.js';
 import type { Prisma } from '../prisma/generated/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { JOB_QUEUE, publishingKey, type JobQueue } from '../jobs/job-queue.js';
+import { JOB_QUEUE, publishingKey, writingKey, type JobQueue } from '../jobs/job-queue.js';
 import { dayWindow } from '../websites/day-window.js';
 import { parseDay } from '../plan/plan-day.js';
 import {
@@ -22,13 +23,15 @@ import {
   articleStatusesFor,
   articleStatusOf,
 } from '../plan/plan-status.js';
+import { PROMPT_VERSION } from '../text/text-provider.js';
 import { articleContentHash } from './content-hash.js';
 import type { ArticleQueryDto } from './articles.dto.js';
 import type {
   ArticleDetailDto,
+  ArticleJobAcceptedDto,
   ArticleListItemDto,
   ArticleListDto,
-  ArticlePublishAcceptedDto,
+  ArticleRevisionsDto,
 } from './articles.types.js';
 
 /**
@@ -178,7 +181,7 @@ export class ArticlesService {
    * post, so a repeat answers the stored job instead of inventing a second version of the work;
    * edited content hashes differently and is new work on its own.
    */
-  async publish(websiteId: string, articleId: string): Promise<ArticlePublishAcceptedDto> {
+  async publish(websiteId: string, articleId: string): Promise<ArticleJobAcceptedDto> {
     const article = await this.prisma.article.findFirst({
       where: { id: articleId, websiteId },
       select: { id: true, status: true, slug: true, title: true, bodyHtml: true },
@@ -209,6 +212,89 @@ export class ArticlesService {
     }
 
     return { articleId: article.id, jobId: job.id };
+  }
+
+  /**
+   * `POST /articles/:articleId/regenerate`: write the article again, keeping the plan item.
+   *
+   * The `writing` key is the contract's `writing:<planItemId>:<promptVersion>` plus the revision
+   * ordinal (`+rev<n>`), because the contract's third segment identifies *a unit of work* and a
+   * redraft of the same prompt version is a new one: with the bare key the `DONE` job of the first
+   * generation would make every regenerate a silent no-op.
+   *
+   * The ordinal is counted from the revisions already on record, so a repeat of the same click is
+   * the same key and therefore the same job — the revision snapshot happens in the handler, exactly
+   * once, when it is about to overwrite the body.
+   */
+  async regenerate(websiteId: string, articleId: string): Promise<ArticleJobAcceptedDto> {
+    const article = await this.prisma.article.findFirst({
+      where: { id: articleId, websiteId },
+      select: {
+        id: true,
+        planItemId: true,
+        promptVersion: true,
+        _count: { select: { revisions: true } },
+      },
+    });
+    if (!article) throw articleNotFound();
+
+    if (article.planItemId === null) {
+      throw new ConflictException({
+        code: 'article_not_regenerable',
+        message: 'article_not_regenerable: the article is not linked to a plan item.',
+      });
+    }
+
+    const version = article.promptVersion ?? PROMPT_VERSION;
+    const ordinal = article._count.revisions + 1;
+
+    const job = await this.queue.enqueue({
+      websiteId,
+      kind: JobKind.WRITING,
+      idempotencyKey: writingKey(article.planItemId, `${version}+rev${ordinal}`),
+      // The reason travels in the payload: it is what tells the handler to keep the body it is
+      // about to replace as a revision, and it keeps that decision out of the route.
+      payload: { planItemId: article.planItemId, reason: 'regenerate' },
+    });
+
+    if (job.status === JobStatus.FAILED) {
+      const retried = await this.queue.retry(job.id);
+      return { articleId: article.id, jobId: retried.id };
+    }
+
+    // Same as `generate`: the calendar shows the row as `queued` until a worker claims it.
+    await this.prisma.contentPlanItem.update({
+      where: { id: article.planItemId },
+      data: { status: PlanItemStatus.QUEUED },
+    });
+
+    return { articleId: article.id, jobId: job.id };
+  }
+
+  /** `GET /articles/:articleId/revisions`: the bodies a redraft replaced, newest first. */
+  async revisions(websiteId: string, articleId: string): Promise<ArticleRevisionsDto> {
+    const article = await this.prisma.article.findFirst({
+      where: { id: articleId, websiteId },
+      select: { id: true },
+    });
+    if (!article) throw articleNotFound();
+
+    const rows = await this.prisma.articleRevision.findMany({
+      where: { articleId: article.id },
+      // `id` breaks the tie, exactly like the article list: one redraft can write two rows in the
+      // same instant.
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, reason: true, bodyHtml: true, createdAt: true },
+    });
+
+    return {
+      data: rows.map((row) => ({
+        id: row.id,
+        reason: row.reason,
+        bodyHtml: row.bodyHtml,
+        createdAt: row.createdAt.toISOString(),
+      })),
+    };
   }
 
   /**

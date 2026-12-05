@@ -38,13 +38,25 @@ export interface ArticleListDto {
 }
 
 /**
- * `202` acknowledgement of `POST /articles/:articleId/publish`. Same shape and same reason as the
- * plan's `generate` acknowledgement: the request only queued the push, so the body names the work
- * (`jobId`) and the article it will change, never the `wpPostId` that does not exist yet.
+ * `202` acknowledgement of a route that only queued work for one article (`publish`, `regenerate`).
+ * Same shape and same reason as the plan's `generate` acknowledgement: the request named the work,
+ * so the body names the job and the article it will change — never the result it does not have yet.
  */
-export interface ArticlePublishAcceptedDto {
+export interface ArticleJobAcceptedDto {
   articleId: string;
   jobId: string;
+}
+
+export interface ArticleRevisionDto {
+  id: string;
+  /** Why the body was replaced; `regenerate` is the only producer today. */
+  reason: string;
+  bodyHtml: string;
+  createdAt: string;
+}
+
+export interface ArticleRevisionsDto {
+  data: ArticleRevisionDto[];
 }
 
 /** Everything a list row has, plus the text and the editorial trail. */
