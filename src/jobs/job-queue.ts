@@ -67,6 +67,15 @@ export function writingKey(planItemId: string, promptVersion: string): string {
 }
 
 /**
+ * The contract's `publishing` key (`api-contract` §Jobs: `publishing:<articleId>:<hash>`). The hash
+ * is a hash of the *content*, not of the article row, so editing the text makes a new key and the
+ * push is new work again; pushing the same text twice is one job.
+ */
+export function publishingKey(articleId: string, contentHash: string): string {
+  return `publishing:${articleId}:${contentHash}`;
+}
+
+/**
  * Exponential backoff without jitter: the contract asks for "3 attempts with exponential backoff",
  * and deterministic deadlines are what the queue tests can assert.
  */

@@ -1,6 +1,20 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import type { ArticleStatus, Prisma } from '../prisma/generated/client.js';
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  ArticleStatus,
+  IntegrationKind,
+  IntegrationStatus,
+  JobKind,
+  JobStatus,
+} from '../prisma/generated/client.js';
+import type { Prisma } from '../prisma/generated/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { JOB_QUEUE, publishingKey, type JobQueue } from '../jobs/job-queue.js';
 import { dayWindow } from '../websites/day-window.js';
 import { parseDay } from '../plan/plan-day.js';
 import {
@@ -8,8 +22,14 @@ import {
   articleStatusesFor,
   articleStatusOf,
 } from '../plan/plan-status.js';
+import { articleContentHash } from './content-hash.js';
 import type { ArticleQueryDto } from './articles.dto.js';
-import type { ArticleDetailDto, ArticleListItemDto, ArticleListDto } from './articles.types.js';
+import type {
+  ArticleDetailDto,
+  ArticleListItemDto,
+  ArticleListDto,
+  ArticlePublishAcceptedDto,
+} from './articles.types.js';
 
 /**
  * The list's columns. `bodyHtml` is absent on purpose: a list of articles must not ship every body,
@@ -57,7 +77,12 @@ type ListRow = Prisma.ArticleGetPayload<{ select: typeof LIST_SELECT }>;
  */
 @Injectable()
 export class ArticlesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    // The publish request never pushes inside the request: it enqueues the contract's `publishing`
+    // job and answers 202 (api-contract §Conventions: long work never blocks a request).
+    @Inject(JOB_QUEUE) private readonly queue: JobQueue,
+  ) {}
 
   async list(
     websiteId: string,
@@ -99,6 +124,115 @@ export class ArticlesService {
       approvedAt: this.iso(row.approvedAt),
       revisionCount: row._count.revisions,
     };
+  }
+
+  /**
+   * `POST /articles/:articleId/approve`: the human gate of S7. `autoPublish` is off by default, so a
+   * drafted article waits in `PENDING_REVIEW` until someone accepts it, and the row records who and
+   * when — that is the provenance the dashboard's feed shows for a published article.
+   *
+   * The contract's table says "DRAFT → APPROVED". `PENDING_REVIEW` is accepted too because it is
+   * the status the `writing` handler produces: a gate that only took `DRAFT` could never approve a
+   * generated article. Anything else is a conflict, not a silent no-op: approving an already
+   * published article is not a state the client should be able to reach.
+   */
+  async approve(
+    websiteId: string,
+    articleId: string,
+    approvedById: string,
+  ): Promise<ArticleDetailDto> {
+    const row = await this.prisma.article.findFirst({
+      where: { id: articleId, websiteId },
+      select: { id: true, status: true },
+    });
+    if (!row) throw articleNotFound();
+
+    if (row.status !== ArticleStatus.DRAFT && row.status !== ArticleStatus.PENDING_REVIEW) {
+      throw new ConflictException({
+        code: 'article_not_reviewable',
+        message: `The article is \`${articleStatusOf(row.status)}\`: only \`draft\` and \`review\` can be approved.`,
+      });
+    }
+
+    await this.prisma.article.update({
+      where: { id: row.id },
+      data: {
+        status: ArticleStatus.APPROVED,
+        approvedById,
+        approvedAt: new Date(),
+      },
+    });
+
+    // The detail read after the write, so the client gets the same shape the GET returns instead of
+    // a second vocabulary for "the article, but just after an action".
+    return this.detail(websiteId, articleId);
+  }
+
+  /**
+   * `POST /articles/:articleId/publish`: enqueue and answer 202. The article must be approved
+   * (either by a human or by `autoPublish`), and the site must be connected over transport A,
+   * because a job that cannot read credentials would only burn three attempts to say so.
+   *
+   * Repeats follow the same rule as `generate`, with one difference the contract's `<hash>` key
+   * forces: `DONE` is *not* a conflict here. Pushing the same text twice is an upsert of the same
+   * post, so a repeat answers the stored job instead of inventing a second version of the work;
+   * edited content hashes differently and is new work on its own.
+   */
+  async publish(websiteId: string, articleId: string): Promise<ArticlePublishAcceptedDto> {
+    const article = await this.prisma.article.findFirst({
+      where: { id: articleId, websiteId },
+      select: { id: true, status: true, slug: true, title: true, bodyHtml: true },
+    });
+    if (!article) throw articleNotFound();
+
+    if (article.status !== ArticleStatus.APPROVED && article.status !== ArticleStatus.PUBLISHED) {
+      throw new ConflictException({
+        code: 'article_not_approved',
+        message: `The article is \`${articleStatusOf(article.status)}\`: approve it before publishing.`,
+      });
+    }
+
+    await this.requireConnectedSite(websiteId);
+
+    const job = await this.queue.enqueue({
+      websiteId,
+      kind: JobKind.PUBLISHING,
+      idempotencyKey: publishingKey(article.id, articleContentHash(article)),
+      payload: { articleId: article.id },
+    });
+
+    // `FAILED` is the owner asking again for work that already gave up: re-arm the same row, exactly
+    // like `generate` does, because a new key would mean a new version of the content.
+    if (job.status === JobStatus.FAILED) {
+      const retried = await this.queue.retry(job.id);
+      return { articleId: article.id, jobId: retried.id };
+    }
+
+    return { articleId: article.id, jobId: job.id };
+  }
+
+  /**
+   * Transport A only (S7): the WordPress integration row must exist, be `CONNECTED` and still carry
+   * an encrypted credential envelope. The envelope is not decrypted here — that is the handler's
+   * job, and decrypting on the request path would only add a way for a bad key to answer 500 to a
+   * request that changes nothing.
+   */
+  private async requireConnectedSite(websiteId: string): Promise<void> {
+    const integration = await this.prisma.integration.findUnique({
+      where: { websiteId_kind: { websiteId, kind: IntegrationKind.WORDPRESS } },
+      select: { status: true, credentials: true },
+    });
+
+    if (
+      !integration ||
+      integration.status !== IntegrationStatus.CONNECTED ||
+      typeof integration.credentials !== 'string'
+    ) {
+      throw new ConflictException({
+        code: 'not_connected',
+        message: 'Connect the site over transport A before publishing.',
+      });
+    }
   }
 
   /**

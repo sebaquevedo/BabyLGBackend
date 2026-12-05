@@ -37,6 +37,16 @@ export interface ArticleListDto {
   data: ArticleListItemDto[];
 }
 
+/**
+ * `202` acknowledgement of `POST /articles/:articleId/publish`. Same shape and same reason as the
+ * plan's `generate` acknowledgement: the request only queued the push, so the body names the work
+ * (`jobId`) and the article it will change, never the `wpPostId` that does not exist yet.
+ */
+export interface ArticlePublishAcceptedDto {
+  articleId: string;
+  jobId: string;
+}
+
 /** Everything a list row has, plus the text and the editorial trail. */
 export interface ArticleDetailDto extends ArticleListItemDto {
   bodyHtml: string;

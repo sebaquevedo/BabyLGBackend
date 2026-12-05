@@ -1,20 +1,21 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard.js';
 import { WebsiteGuard } from '../common/guards/website.guard.js';
-import { CurrentWebsite } from '../common/decorators/current-user.decorator.js';
+import { CurrentUser, CurrentWebsite } from '../common/decorators/current-user.decorator.js';
 import type { Website } from '../prisma/generated/client.js';
 import { ArticlesService } from './articles.service.js';
 import { ArticleQueryDto } from './articles.dto.js';
 
 /**
- * The read side of the article list. Same two guard layers as `PlanController`'s reads:
+ * The article reads plus the two editorial actions. Same two guard layers as `PlanController`:
  * `JwtAuthGuard` proves who is calling, `WebsiteGuard` resolves `:websiteId` through a membership
  * and answers 404 (never 403) for a foreign site; the handler queries with the id the guard proved.
  *
  * Declaration order matters next door: `GET /websites/:websiteId/articles/counts` lives on
  * `PlanController`, which is registered before this module, so `:articleId` must not match it. The
- * spec asserts that the counters still answer rather than 404.
+ * spec asserts that the counters still answer rather than 404. The two POST routes below cannot
+ * collide with it anyway: `counts` is a GET, and both of them carry a second segment.
  */
 @ApiTags('articles')
 @ApiBearerAuth()
@@ -39,5 +40,26 @@ export class ArticlesController {
   @ApiOperation({ summary: 'One article with its body, jsonld and revision count' })
   detail(@CurrentWebsite() website: Website, @Param('articleId') articleId: string) {
     return this.articles.detail(website.id, articleId);
+  }
+
+  @Post(':websiteId/articles/:articleId/approve')
+  @HttpCode(200)
+  @UseGuards(JwtAuthGuard, WebsiteGuard)
+  @ApiOperation({ summary: 'Approve a drafted article, recording who approved it and when' })
+  approve(
+    @CurrentWebsite() website: Website,
+    @Param('articleId') articleId: string,
+    // The approver is the caller, taken from the token the guard verified — never from the body.
+    @CurrentUser('sub') userId: string,
+  ) {
+    return this.articles.approve(website.id, articleId, userId);
+  }
+
+  @Post(':websiteId/articles/:articleId/publish')
+  @HttpCode(202)
+  @UseGuards(JwtAuthGuard, WebsiteGuard)
+  @ApiOperation({ summary: 'Enqueue the WordPress push of an approved article' })
+  publish(@CurrentWebsite() website: Website, @Param('articleId') articleId: string) {
+    return this.articles.publish(website.id, articleId);
   }
 }
