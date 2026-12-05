@@ -190,8 +190,13 @@ export class OverviewService {
       };
 
       // Provenance travels with article activities only; for every other kind the keys are
-      // meaningless and sending them null would imply they were measured.
-      if (kind === 'article_published' || kind === 'article_improved') {
+      // meaningless and sending them null would imply they were measured. `article_drafted` is one
+      // of them: the publisher writes it with the model and the prompt version that produced it.
+      if (
+        kind === 'article_published' ||
+        kind === 'article_improved' ||
+        kind === 'article_drafted'
+      ) {
         const approvedBy = asRecord(payload.approvedBy);
         meta.model = asString(payload.model);
         meta.promptVersion = asString(payload.promptVersion);

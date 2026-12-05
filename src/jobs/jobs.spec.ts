@@ -11,8 +11,10 @@ import { PostgresJobQueue } from './postgres.job-queue.js';
  *
  * Both halves live in one file on purpose. The queue is global — a claim takes *any* due row — so
  * two spec files claiming concurrently would steal each other's jobs and assert on the wrong one.
- * For the same reason this suite clears the `jobs` table: it is the only thing that claims, so it
- * owns that table. Feature suites that merely enqueue must not drain.
+ * For the same reason this suite clears the `jobs` table: it owns the queue's own rules, while
+ * `src/articles/article-generation.spec.ts` owns the one pipeline that drains it. `vitest.config.ts`
+ * runs spec files one at a time (`fileParallelism: false`) so both owners never overlap; a feature
+ * suite that merely enqueues still must not drain.
  *
  * Fixtures use the `@jobs.test.citera.local` suffix and are removed in afterAll.
  */
@@ -267,5 +269,26 @@ describe('JobRunner — dispatch and terminal failures', () => {
 
     expect(handled).toBe(1);
     expect(first.processed + second.processed).toBe(1);
+  });
+
+  it('re-arms a terminally failed job and refuses a job that is not failed', async () => {
+    const job = await queue.enqueue({
+      websiteId: websiteA,
+      kind: JobKind.WRITING,
+      idempotencyKey: `writing:${websiteA}:retry`,
+    });
+
+    // PENDING is not a retryable state: resetting its attempts would hide a real attempt.
+    await expect(queue.retry(job.id)).rejects.toMatchObject({ code: 'job_not_failed' });
+
+    await prisma.job.update({
+      where: { id: job.id },
+      data: { status: 'FAILED', attempts: 3, lastError: 'article rejected' },
+    });
+
+    const revived = await queue.retry(job.id);
+
+    expect(revived).toMatchObject({ id: job.id, status: 'PENDING', attempts: 0, lastError: null });
+    expect(revived.runAt.getTime()).toBeLessThanOrEqual(Date.now());
   });
 });

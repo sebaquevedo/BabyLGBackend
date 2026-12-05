@@ -75,9 +75,10 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T2 | S2, S3 | worker | keywords (`GET`/`POST` bulk/`DELETE`) + `GET /clusters`, transaction per batch, `409 keyword_duplicate`, 10 HTTP tests — `242fbb1` |
 | T3 | S2, S3 | worker | plan calendar (`?from&to`, grouped by day, derived `planStatus`) + CRUD + `/articles/counts`; day helpers extracted to `src/websites/day-window.ts`; 14 HTTP tests |
 | T4 | S4, S5 | worker | `TextProvider` seam (glm via injectable transport + fake), prompt contract, `validateArticle` with one reason code per rule; `text.module.ts` closed by the parent after the worker was cancelled mid-flight; 29 tests |
-| T5 | S2, S3, S6 | pending | articles read endpoints + `generate` job (202): text → validation → hero → DRAFT/PENDING_REVIEW → activity |
-| T6 | S2, S7 | pending | `approve` + `publish` job: transport-A upsert by slug, `wpPostId`, `publishedAt`, activity |
-| T7 | S2 | pending | `regenerate` (keeps the plan item) + `revisions` |
+| T5a | S2, S3 | worker | `GET /articles` + `GET /articles/:articleId` with derived `status`, provenance, day window and `revisionCount`; reverse status lookup added to `plan-status.ts` (no duplicate table); 9 HTTP tests |
+| T5b | S2, S5, S6, S7 | inline | `POST /plan/:itemId/generate` (202, key `writing:<planItemId>:<promptVersion>`, repeat rules: no-op while pending, re-arm when failed, `409 writing_already_done`) + the `writing` handler (brief → text → `validateArticle` **before** the hero → `ImageProvider` → `AssetsService` → `Article` PENDING_REVIEW → plan item READY → `ARTICLE_DRAFTED` activity) + `Article.heroAssetId` relation + `JobQueue.retry` + `JobRunner` wired in `AppModule`; 11 HTTP/pipeline tests + 1 queue test, `fileParallelism: false` because the queue is global — commit `af3da6d` |
+| T6 | S2, S7 | inline | `POST /articles/:articleId/approve` (DRAFT or PENDING_REVIEW → APPROVED with `approvedById`/`approvedAt`, `409 article_not_reviewable`) + `POST /articles/:articleId/publish` (202 `{articleId, jobId}`, key `publishing:<articleId>:<contentHash>`, `409 article_not_approved` / `409 not_connected`) + the `publishing` handler (transport-A envelope decrypted, upsert by slug, `wpPostId`/`publishedAt`, `ARTICLE_PUBLISHED`) + `autoPublish` branch in the writing handler; `WORDPRESS_TRANSPORT` seam (fetch impl + injectable token); 12 route/handler tests + 1 autoPublish test — `02690bc`, `af2fea0` |
+| T7 | S2 | worker | `regenerate` (202 `{articleId, jobId}`, key `writing:<planItemId>:<promptVersion>+rev<n>`, payload `reason: 'regenerate'`, `409 article_not_regenerable`) + `GET /revisions` (`{data:[{id, reason, bodyHtml, createdAt}]}`, replaced body, newest first) + the handler keeps the replaced body as an `ArticleRevision` before it overwrites; 6 HTTP/pipeline tests, RED observed with the routes removed (6/6 failed) — see L15 |
 
 ## Log
 
@@ -132,3 +133,116 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   **29/29** in `src/text`, **134/134 unit**, **2/2 e2e**, build + oxlint clean. The seam reads env
   inside a `useFactory` for the same reason T1's queue does. `GLM_BASE_URL`, `GLM_TEXT_MODEL` and
   `GLM_API_KEY` remain an owner confirmation — the only thing between this and a real draft.
+- **L10** (parent, 2026-11-29): the slice was delivered as PR #1 (`feat/publisher-core`, merged as
+  `427e73e`) after T4. T5 was then split in two, because read routes and the generation pipeline are
+  different risks (one is a response shape, the other spends model money and writes three tables):
+  T5a read routes, T5b generate + handler + runner wiring.
+- **L11** (parent, 2026-11-29): T5a verified by the parent — **9/9** articles, **143/143 unit**, **2/2
+  e2e**, build + oxlint clean. The worker could not run anything: Docker Desktop had stopped and
+  nothing listened on 5433, so it reported `partial` with stubbed-Prisma evidence instead of
+  inventing a green. That is the right behaviour; the parent restarted the engine and ran the real
+  suite. Two error codes had no contract entry (`article_day_invalid`, `article_range_invalid`) and
+  the payload shape was open again, so both are now frozen in `docs/api-contract.md` §Articles.
+- **L12** (parent, 2026-11-30): T5b done inline — the pipeline is one behavior (route → job → text →
+  validation → hero → article → activity), so splitting it across workers would have separated the
+  parts that must agree on ordering. Decisions the contract had left open, frozen in
+  `docs/api-contract.md`:
+  (a) the 202 body is `{ planItemId, jobId }` — at 202 the article does not exist, so naming it would
+  be a lie for the first minute; the client watches `GET /plan`.
+  (b) a repeat is not new work: `PENDING`/`RUNNING` is a no-op with the same job, `FAILED` re-arms the
+  job (the owner's retry of the *same* work), and `DONE` is `409 writing_already_done` because writing
+  a new revision is `regenerate` (T7) and deserves its own revision trail.
+  (c) `400 plan_item_brief_missing` when the item has neither keyword nor title: S5 rejects a body that
+  never says the keyword, so enqueueing would only burn a generation.
+  (d) the brief falls back from the linked keyword to the item's own title.
+  Verified: **155/155 unit**, **2/2 e2e**, build + oxlint clean (three pre-existing
+  `no-base-to-string` warnings in `integrations`, untouched). Two things worth remembering:
+  (a) **the queue is global, so two spec files cannot drain it in parallel** — `claim()` takes any due
+  row, and `jobs.spec.ts` clears the table in `beforeEach`. `vitest.config.ts` now sets
+  `fileParallelism: false`; the suite went from ~13 s to 33 s, which is cheaper than a flake that
+  steals another suite's job. `jobs.spec.ts` owns the queue's rules, `article-generation.spec.ts` owns
+  the pipeline that drains it.
+  (b) `JobQueue.retry` had to exist: the contract says a retry after a terminal failure "needs a new
+  key", which describes a *new version* of the work, and the owner's retry button is the same work.
+  `retry` is guarded by status (`job_not_failed`) so it cannot reset the attempts of a running job.
+  `autoPublish`'s direct-to-publish branch is deliberately absent: it needs the `publishing` handler
+  (T6), and until then every generated article lands in `PENDING_REVIEW`, which is what the contract
+  says for the default and never silently publishes. The live end-to-end (real GLM + ComfyUI hero)
+  still waits on the `GLM_*` values from the owner and on ComfyUI being up.
+- **L13** (parent, 2026-11-30): live smoke of T5b against the owner's ComfyUI, after he started
+  ComfyUI Desktop. Real render, no stubs on the image side: `IMAGE_PROVIDER=comfyui` produced a
+  **1344×768 PNG of 1.125.396 bytes** (seed 3772799592, `Juggernaut-XL_v9_RunDiffusionPhoto_v2`), the
+  whole pipeline (brief → fake text → `validateArticle` → hero → asset → article → activity) took
+  **33,995 s**, the plan item ended `READY` and the article `PENDING_REVIEW` with the asset's
+  provenance in `meta`. The image is legible and on-brief (an editorial kitchen for the keyword
+  "cocinas luminosas"), which is the point of a local backend: free iteration before spending on
+  nano-banana. Server state at the time: ComfyUI 0.46.4, `vram_free` 7,47 GB, RAM free ~470 MB — the
+  RAM figure is why the machine is the constraint, not the GPU. Two owner inputs still stand between
+  this and a *fully* real run: `GLM_BASE_URL`/`GLM_TEXT_MODEL`/`GLM_API_KEY` (text was the fake
+  provider here) and `IMAGE_PROVIDER=comfyui` in `back/.env`, which the agent cannot edit.
+- **L14** (parent, 2026-12-05): T6 landed as `02690bc` (approve + publish enqueue) and `af2fea0` (the
+  `publishing` handler + the `autoPublish` branch). Verified: build + oxlint clean, **168/168 unit**
+  (33 in `src/articles`), **2/2 e2e**. Decisions the contract had left open, frozen in
+  `docs/api-contract.md` §Articles:
+  (a) `approve` accepts `PENDING_REVIEW` as well as `DRAFT`. The table says "DRAFT → APPROVED", but
+  `PENDING_REVIEW` is what the writing handler produces (S7's `autoPublish` off), so a gate that took
+  `DRAFT` alone could never approve a generated article. Anything else is `409
+  article_not_reviewable`, and a refused approval leaves the row untouched.
+  (b) 200 with the article **detail** — the same shape `GET /articles/:articleId` returns — instead
+  of a second vocabulary for "the article, just after an action".
+  (c) `publish` answers 202 `{ articleId, jobId }` like `generate` does, and its repeat rules differ
+  from `generate` in exactly one place: `DONE` is **not** `409`. The contract's key is
+  `publishing:<articleId>:<hash>` of the *content*, and pushing the same text twice is an upsert of
+  the same post, so a repeat answers the stored job; edited text hashes differently and is new work
+  on its own. `FAILED` re-arms the same row, as `generate` does.
+  (d) An unconnected site is `409 not_connected` **before** the enqueue: a job that cannot read
+  credentials would only burn three attempts to say so.
+  (e) A `draft` push (`wpDefaults.defaultStatus = 'draft'`) records `wpPostId` but keeps the article
+  `APPROVED` and `publishedAt` null, and the feed row carries `status: 'draft'`. Claiming `published`
+  for a post WordPress did not publish would be a lie the dashboard repeats.
+  (f) `autoPublish` on: the writing handler approves the draft itself (`approvedById` null,
+  `approvedAt` set, which is what the Overview's provenance documents) and enqueues the push. It
+  enqueues even when nothing is connected: the failure then shows in the feed as a `FAILED` row
+  naming `not_connected`, which beats an article that silently never went out.
+  Open consequences, deliberately not resolved here:
+  (a) `wpDefaults.category`, `.tags`, `.author` and `.featuredImage` are **not** sent. They are
+  stored as names and a boolean, while WordPress wants term ids and an attachment id: category/tags
+  need a term lookup and `featuredImage` needs a `/media` upload of the hero. Sending a name where
+  core expects an id makes every publish fail with a 400, so the slice sends title, slug, content,
+  excerpt and status and records the gap instead of faking it.
+  (b) A rejected push retries three times even when retrying cannot help (`wp_auth_failed`). The
+  contract's retry policy is uniform and this slice did not invent a non-retryable class; the failed
+  attempts are visible in the feed, which is what the owner needs to fix the credential.
+  (c) `GET /articles/:articleId` still reports a `PUBLISHED` article's `wpPostId` after a regenerate
+  moves it back to `review`: the post on the site still holds the previous body until the next
+  publish upserts it, so the id is the truth about the site, not about the row.
+  (d) **`npm test` does not load `.env`**, so it falls back to `postgresql://citera:citera@localhost:
+  5432/citera` while this machine's container publishes **5433** and another Postgres holds 5432 —
+  every suite fails with "the provided database credentials for `citera` are not valid". Both the
+  suite and the e2e config need `node --env-file=.env ./node_modules/vitest/vitest.mjs run`, which is
+  what the runs above used. Fixing it properly means loading `.env` in `vitest.config.ts`; that is
+  shared test bootstrap, so it is left as an owner decision rather than smuggled into this task.
+  Remembered: the worker/agent environment must start Docker Desktop before any run, and the queue's
+  global claim means a spec that drains must clear the rows it did not create.
+- **L15** (parent, 2026-12-05): T7 landed by a worker (`src/articles/article-revisions.spec.ts`), with
+  the service, the handler snapshot and the types written by the parent while it ran; the parent ran
+  build, lint, **174/174 unit** (4 files in `src/articles`, 39 tests) and **2/2 e2e** on the merged
+  tree. The worker observed **RED** with the routes removed (6/6 failed with 404) and **GREEN** with
+  them, which is the only honest way to know the spec is testing the routes. Two decisions frozen in
+  `docs/api-contract.md` §Articles:
+  (a) **the key needed an amendment**: `writing:<planItemId>:<promptVersion>` identifies a unit of
+  work, and the first generation's `DONE` job under that key would turn every regenerate into a
+  silent no-op, so a redraft appends `+rev<n>` (n = revisions on record + 1). The ordinal is stable
+  until a revision exists, so a repeated click is the same job instead of two redrafts.
+  (b) **the snapshot belongs to the handler, not the route**: the job payload carries
+  `reason: 'regenerate'` and the handler records the body it is about to replace. Snapshotting in the
+  route would have written a revision per click, before any generation happened, and would have left
+  a revision behind for a redraft that failed. A plain generate never sets the reason, so a retry of
+  the same work still does not manufacture revisions for content nobody read.
+  Consequence worth remembering: regenerating a `PUBLISHED` article moves the row back to `review`
+  while `wpPostId`/`publishedAt` stay — the site still holds the previous body until the next publish
+  upserts it. That is L14(c), now reachable in practice.
+  The slice's P0 scope is complete: keywords → calendar → article → hero → approval → push to
+  WordPress, every route in S2 answered. What is still missing is owner input, not code:
+  `GLM_BASE_URL`/`GLM_TEXT_MODEL`/`GLM_API_KEY`, `IMAGE_PROVIDER=comfyui`, and `PATCH
+  /articles/:articleId` (the one route in the frozen table no task claimed — the editor's save).

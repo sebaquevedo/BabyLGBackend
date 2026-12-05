@@ -19,6 +19,7 @@ import { Roles } from '../common/decorators/roles.decorator.js';
 import type { Website } from '../prisma/generated/client.js';
 import { PlanService } from './plan.service.js';
 import { CreatePlanItemDto, PlanQueryDto, UpdatePlanItemDto } from './plan.dto.js';
+import type { PlanGenerateAcceptedDto } from './plan.types.js';
 
 /**
  * Same two guard layers as `KeywordsController`: `JwtAuthGuard` proves who is calling,
@@ -74,6 +75,21 @@ export class PlanController {
     @Param('itemId') itemId: string,
   ): Promise<void> {
     await this.plan.remove(website.id, itemId);
+  }
+
+  @Post(':websiteId/plan/:itemId/generate')
+  @UseGuards(JwtAuthGuard, WebsiteGuard, RolesGuard)
+  @Roles('OWNER', 'ADMIN', 'EDITOR')
+  @HttpCode(202)
+  @ApiOperation({
+    summary:
+      'Enqueue the `writing` job of one plan item; 202, the article is produced by a worker',
+  })
+  generate(
+    @CurrentWebsite() website: Website,
+    @Param('itemId') itemId: string,
+  ): Promise<PlanGenerateAcceptedDto> {
+    return this.plan.generate(website.id, itemId);
   }
 
   @Get(':websiteId/articles/counts')
