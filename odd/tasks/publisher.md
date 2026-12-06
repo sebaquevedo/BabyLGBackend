@@ -391,3 +391,22 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   the typed `asset_storage_failed` fallback and go out without an image. A hero the owner can *see*
   on the site needs one regenerate with storage and an image provider configured (ComfyUI was off at
   the time), which is a run, not code.
+- **L19** (owner, 2026-12-06): "la sesion anterior se cerro, termina lo que estaba haciendose y
+  dejalo pusheado". The resumed session found the tree already clean at `0d563a0`, so the first job
+  was to **prove** that rather than assume it: build and `oxlint` clean, unit **200 passed / 2
+  skipped** (`node --env-file=<local env file> ./node_modules/vitest/vitest.mjs run` — plain
+  `npm test` loads no env file and would report the host's 5432 Postgres instead), e2e **2/2**.
+  Pushed `a6701a2..0d563a0` (six commits: T9, T10, T11 and their docs) to
+  `origin/feat/publisher-writing`; the branch is in sync and T11's evidence stands.
+  The one item that is not code stays open, and it is blocked on configuration only the owner can
+  set, because the app's local env file is off-limits to the agent: `TEXT_PROVIDER`,
+  `IMAGE_PROVIDER`, `COMFYUI_BASE_URL`, `ASSET_STORAGE` and `CREDENTIALS_ENCRYPTION_KEY` are all
+  **absent**, so the app process falls back to the fake providers and transport A has no key to
+  decrypt a site's envelope. The live smoke proves the featured-image path precisely because it
+  injects its own env and keys; the running app cannot render a real hero under today's values.
+  Observed at the same time: ComfyUI Desktop is up and serves its API on **8000** (not 8188 — that
+  port is a red herring), the local WordPress container answers on `8090`, and
+  `docker-compose.wordpress.yml` installs no `wp` CLI, so a fresh application password has to be
+  created in wp-admin.
+  Written down for the next session: "everything is committed and pushed" is not "the hero is live on
+  the site". The gap is six environment values, and it is a run, not a task.
