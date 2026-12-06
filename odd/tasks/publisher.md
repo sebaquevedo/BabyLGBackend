@@ -113,6 +113,29 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   from. The other half of the pair lives on the WordPress side: core only accepts application
   passwords over plain http when the site declares `WP_ENVIRONMENT_TYPE = 'local'`, which is what the
   compose file sets.
+- **S13 — the hero travels to the site as the featured image** (owner decision, 2026-12-06: "vale,
+  el texto esta ahi, y la imagen?" → featured image only, parity with the reference, which sets the
+  hero as the featured image and never hotlinks).
+  Rules:
+  (a) When the article has a hero (`heroAssetId`) and the site has not turned the feature off
+  (`wpDefaults.featuredImage !== false`), the publishing job uploads the hero to the site's media
+  library (`POST /wp/v2/media`) and sends `featured_media` with the post. Absent means on, because
+  the hero is part of the article we generated; `false` is the site saying it manages its own
+  images.
+  (b) The upload happens **once per hero**: `Article.heroMediaId` records the media item and
+  `heroMediaAssetId` records which asset it came from, so republishing reuses it and only a *new*
+  hero (a regenerate) uploads again. Without that, every publish would leave another copy in the
+  customer's media library.
+  (c) A failed upload must not cost the article: the post is pushed without a featured image and
+  the `ARTICLE_PUBLISHED` activity payload carries `heroMedia: { ok: false, code }`. An image is not
+  worth an unpublished article, and silence about it is not acceptable either.
+  (d) The bytes come from our own storage, never from the site: `Asset.storageKey` is stored when the
+  asset is written and `AssetsService.read()` fetches through the `AssetStorage` seam (`get`), so a
+  private bucket works and nothing needs a public URL.
+  (e) Out of scope: inline images inside the body (there are none today), cross-article media dedupe,
+  the media item's own `alt_text` (core's binary upload cannot carry it, so it would be a second
+  request with its own failure mode — the alt stays on our asset and reaching the site is recorded as
+  a follow-up), and `wpDefaults.category/tags/author`, still open as L14(a).
 
 ## Tasks
 
@@ -129,6 +152,7 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
 | T8 | S2, S10 | worker | `PATCH /articles/:articleId`: the editor's save (`title`, `bodyHtml`, `metaTitle`, `metaDescription`, `slug`), `wordCount` recomputed, S5 rules deliberately not applied, `409 article_slug_taken`, status/approval/provenance/`wpPostId` untouched; on branch `feat/article-editor-save`, stacked on PR #2 |
 | T9 | S11 | worker | REST base resolution per site (`wp-json` → `index.php?rest_route=` only on a 404 that is not JSON), cached per site, shared with `IntegrationsService`'s connect/test ping, injectable `fetch`; tests offline. Found because `devconcept.cl` answers Apache's HTML 404 on `/wp-json/` while `?rest_route=` works |
 | T10 | S12 | inline | the local-only scheme exception: `hostOf`/`isLoopbackSiteUrl`/`schemeFor`/`siteOrigin` in `wordpress-rest-base.ts` as the single definition every WordPress base is built from, `connect` accepts a loopback site address, plus `docker-compose.wordpress.yml`, `env.example` and the README recipe; 8 scheme tests + 1 connect test, RED observed by reverting the condition (`url_invalid`); live publish to the local container (`wpPostId` 5) and the live smoke — `3ddf90b`, smoke fix `fd1367b` |
+| T11 | S13 | worker (crashed) + parent | hero → media library: `AssetStorage.get` + `AssetsService.read`, `Asset.storageKey`, `Article.heroMediaId`/`heroMediaAssetId`, `FetchWordPressTransport.uploadMedia`, and the publishing handler's upload-once-then-`featured_media` with a recorded fallback; 4 route/pipeline tests + 4 seam tests, live smoke now 2/2 against the local container — `85b9030`, `8a692b5` |
 
 ## Log
 
@@ -333,3 +357,37 @@ credentials, `Website.publishHour`/`autoPublish`); this slice joins them.
   `jobs` rows, and the next `jobs.spec.ts` claim takes them — "expected X to be Y" is residue, not a
   regression; the queue is global and the spec assumes it starts empty.
 `devconcept.cl` stays **production**: the local container is the only place this slice writes.
+- **L18** (owner, 2026-12-06): "vale, el texto esta ahi, y la imagen?" → chose **featured image only**
+  ("Solo featured image (paridad BLG)"). The question was fair: the article had a hero
+  (`heroAssetId`, 1344×768, alt text) and the post on the site had none, because the slice could
+  upload nothing — `wpDefaults.featuredImage` was a switch with no code behind it.
+  What landed (S13, T11): the storage seam learned to read (`AssetStorage.get`, `Asset.storageKey`,
+  `AssetsService.read`), the transport learned `uploadMedia` (raw body + `Content-Disposition` +
+  basic auth, failures mapped like every other call), and the publishing handler uploads the hero to
+  the site's media library before the upsert and sends `featured_media`.
+  Two rules that were not obvious and are the ones worth keeping:
+  (a) **upload once per hero**. `heroMediaId` is the attachment and `heroMediaAssetId` says which
+  asset it was made from, so a republish costs nothing while a regenerate (a new asset) uploads once
+  more. Keying on the article alone would leave another copy in the customer's library on every
+  edit; keying on nothing would upload on every push.
+  (b) **an image never costs an article**. A failed read or upload publishes the post without a
+  featured image and records `heroMedia: { ok: false, code }` in the `article_published` payload —
+  BLG's own graceful fallback, minus the silence.
+  Deliberately dropped on review: `uploadMedia` took an `alt` parameter the transport never sent
+  (core's binary upload cannot carry `alt_text`), because an interface that promises what it does not
+  do is worse than a named gap. The gap is recorded (`docs/pending-work.md` #10) with the reason a
+  naive fix is wrong: the attachment already exists after the upload, so a second call that fails
+  must not make the next publish upload a duplicate.
+  Process note: the worker wrote this unit and **crashed** (`pi exited with code 3221226505`, a
+  Windows fail-fast in the harness, not a test failure) before reporting. The parent reviewed every
+  changed file, removed the dead parameter, fixed two WordPress test doubles the new interface method
+  broke, and reran everything itself — the numbers below are the parent's, not the worker's report.
+  Verification observed: unit **200/201** (the skip is the live smoke, by design), e2e **2/2**,
+  `nest build` and `oxlint` clean, live smoke **2/2** against `localhost:8090` (a post upsert and a
+  real media upload whose `featured_media` core reports back), with the post and the attachment
+  deleted afterwards and the throwaway application password revoked — the site holds 2 posts and **0**
+  attachments. The article already published as T10 (id `cmxb115zq...`, `wpPostId` 5) has no
+  `storageKey`, because it was written before the column existed: republishing it now would record
+  the typed `asset_storage_failed` fallback and go out without an image. A hero the owner can *see*
+  on the site needs one regenerate with storage and an image provider configured (ComfyUI was off at
+  the time), which is a run, not code.
