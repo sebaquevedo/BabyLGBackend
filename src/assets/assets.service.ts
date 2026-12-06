@@ -1,7 +1,12 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { Asset, AssetKind } from '../prisma/generated/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { ASSET_STORAGE, buildAssetKey, type AssetStorage } from './asset-storage.js';
+import {
+  ASSET_STORAGE,
+  AssetStorageError,
+  buildAssetKey,
+  type AssetStorage,
+} from './asset-storage.js';
 
 export interface CreateAssetInput {
   websiteId: string;
@@ -11,6 +16,14 @@ export interface CreateAssetInput {
   alt: string;
   /** Image provenance (`provider`, `model`, `prompt`, `seed`, size) kept in the existing JSON column. */
   meta?: Record<string, unknown>;
+}
+
+/** The bytes of a stored asset, as the publisher hands them to WordPress (S13d). */
+export interface StoredAsset {
+  bytes: Buffer;
+  contentType: string;
+  /** The asset's alt text; `null` on a row written before one was asked for. */
+  alt: string | null;
 }
 
 /**
@@ -42,6 +55,9 @@ export class AssetsService {
           websiteId: input.websiteId,
           kind: input.kind,
           url,
+          // The key the bytes were just uploaded under: without it the object is unreachable and the
+          // publisher has to hotlink a URL a private bucket does not serve.
+          storageKey: key,
           alt: input.alt,
           meta: input.meta as never,
         },
@@ -54,6 +70,36 @@ export class AssetsService {
         // Swallowed on purpose; see above.
       }
       throw error;
+    }
+  }
+
+  /**
+   * The stored bytes of one asset, read back through the storage seam (S13d).
+   *
+   * A row without a `storageKey` — or one that does not exist — is the **typed** storage failure,
+   * never a bare error: the publisher treats it as "publish without a featured image" (S13c), so it
+   * must be a code it can name instead of a 500 in the middle of a publish.
+   */
+  async read(id: string): Promise<StoredAsset> {
+    const asset = await this.prisma.asset.findUnique({
+      where: { id },
+      select: { storageKey: true, alt: true },
+    });
+    if (!asset || asset.storageKey === null || asset.storageKey.trim() === '') {
+      throw new AssetStorageError(
+        'asset_storage_failed',
+        `asset ${id} has no stored object to read`,
+      );
+    }
+
+    try {
+      const object = await this.storage.get(asset.storageKey);
+      return { bytes: object.bytes, contentType: object.contentType, alt: asset.alt };
+    } catch (error) {
+      if (error instanceof AssetStorageError) throw error;
+      throw new AssetStorageError('asset_storage_failed', `asset ${id} cannot be read`, {
+        cause: error,
+      });
     }
   }
 }

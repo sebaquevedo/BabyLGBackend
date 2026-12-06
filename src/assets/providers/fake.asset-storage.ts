@@ -1,4 +1,9 @@
-import type { AssetStorage, AssetStorageName, AssetStoragePutInput } from '../asset-storage.js';
+import {
+  AssetStorageError,
+  type AssetStorage,
+  type AssetStorageName,
+  type AssetStoragePutInput,
+} from '../asset-storage.js';
 
 /**
  * In-memory backend for tests and offline work (`ASSET_STORAGE=fake`). It keeps what it stored and
@@ -12,6 +17,17 @@ export class FakeAssetStorage implements AssetStorage {
   put(input: AssetStoragePutInput): Promise<{ url: string }> {
     this.puts.set(input.key, { bytes: input.bytes, contentType: input.contentType });
     return Promise.resolve({ url: `https://assets.test/${input.key}` });
+  }
+
+  /** What `put` stored, or the same typed failure a real bucket answers for a missing key. */
+  get(key: string): Promise<{ bytes: Buffer; contentType: string }> {
+    const stored = this.puts.get(key);
+    if (!stored) {
+      return Promise.reject(
+        new AssetStorageError('asset_storage_failed', `fake: no object stored at ${key}`),
+      );
+    }
+    return Promise.resolve({ bytes: stored.bytes, contentType: stored.contentType });
   }
 
   remove(key: string): Promise<void> {

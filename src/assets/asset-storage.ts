@@ -21,6 +21,12 @@ export interface AssetStorage {
   readonly name: AssetStorageName;
   /** Stores the object and returns the URL a site or a dashboard can load directly. */
   put(input: AssetStoragePutInput): Promise<{ url: string }>;
+  /**
+   * Reads the stored object back (S13d). The publisher hands these bytes to WordPress, which is why
+   * this seam needs a download at all: the site's media library takes an upload, never a hotlink,
+   * and a private bucket has no public URL to offer.
+   */
+  get(key: string): Promise<{ bytes: Buffer; contentType: string }>;
   /** Deletes an object; used to undo an upload whose database row could not be written. */
   remove(key: string): Promise<void>;
 }
@@ -54,6 +60,27 @@ export function extensionFor(contentType: string): string {
       return 'webp';
     default:
       return 'bin';
+  }
+}
+
+/**
+ * The inverse of `extensionFor`: the content type a key's extension implies, so a backend that does
+ * not report one (or a row written before it did) still hands WordPress a truthful header.
+ * Anything unrecognised is `application/octet-stream` rather than a lying `image/png`.
+ */
+export function contentTypeForKey(key: string): string {
+  const dot = key.lastIndexOf('.');
+  const extension = dot === -1 ? '' : key.slice(dot + 1).trim().toLowerCase();
+  switch (extension) {
+    case 'png':
+      return 'image/png';
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'webp':
+      return 'image/webp';
+    default:
+      return 'application/octet-stream';
   }
 }
 

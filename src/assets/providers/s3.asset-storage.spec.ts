@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { S3AssetStorage, type PutObjectTransport } from './s3.asset-storage.js';
+import { S3AssetStorage, type GetObjectTransport, type PutObjectTransport } from './s3.asset-storage.js';
 
 /**
  * The S3 backend serves both development (MinIO) and production (Backblaze B2): same code, different
@@ -64,5 +64,34 @@ describe('S3AssetStorage — public bucket, no signed URLs', () => {
     await expect(storage.put({ key: KEY, bytes: BYTES, contentType: 'image/png' })).rejects.toMatchObject({
       code: 'asset_storage_failed',
     });
+  });
+});
+
+/**
+ * WordPress is handed the bytes, never a URL, so the same seam has to read the object back. The
+ * download is injected for the same reason the upload is: the request is what matters, not a bucket.
+ */
+describe('S3AssetStorage.get — the publisher reads the bytes it stored', () => {
+  it('fetches by bucket and key and returns the bytes with their content type', async () => {
+    const getObject = vi.fn<GetObjectTransport>(async () => ({
+      bytes: BYTES,
+      contentType: 'image/png',
+    }));
+    const storage = new S3AssetStorage({ env: ENV, getObject });
+
+    const result = await storage.get(KEY);
+
+    expect(getObject).toHaveBeenCalledWith({ Bucket: 'citera', Key: KEY });
+    expect(result.bytes.equals(BYTES)).toBe(true);
+    expect(result.contentType).toBe('image/png');
+  });
+
+  it('maps a missing object to the typed storage error instead of leaking the SDK exception', async () => {
+    const getObject = vi.fn<GetObjectTransport>(async () => {
+      throw new Error('NoSuchKey');
+    });
+    const storage = new S3AssetStorage({ env: ENV, getObject });
+
+    await expect(storage.get(KEY)).rejects.toMatchObject({ code: 'asset_storage_failed' });
   });
 });
