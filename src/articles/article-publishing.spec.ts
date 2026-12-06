@@ -5,6 +5,9 @@ import request from 'supertest';
 import { ArticlesModule } from './articles.module.js';
 import { PlanModule } from '../plan/plan.module.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { ASSET_STORAGE } from '../assets/asset-storage.js';
+import { AssetsService } from '../assets/assets.service.js';
+import { FakeAssetStorage } from '../assets/providers/fake.asset-storage.js';
 import { JOB_HANDLERS, JobRunner, type JobHandler } from '../jobs/job-runner.service.js';
 import { JOB_QUEUE, type JobQueue } from '../jobs/job-queue.js';
 import { encryptCredentials } from '../integrations/crypto.js';
@@ -12,12 +15,15 @@ import { articleContentHash } from './content-hash.js';
 import {
   WORDPRESS_TRANSPORT,
   WordPressError,
+  type WordPressMedia,
+  type WordPressMediaInput,
   type WordPressPost,
   type WordPressPostInput,
   type WordPressTransport,
 } from './wordpress.transport.js';
 import {
   ArticleStatus,
+  AssetKind,
   IntegrationKind,
   IntegrationStatus,
   JobKind,
@@ -40,12 +46,16 @@ process.env.CREDENTIALS_ENCRYPTION_KEY ??= '00112233445566778899aabbccddeeff0011
 
 const TAG = '@article-publishing.test.citera.local';
 
+/** The bytes of a hero as our storage hands them back: the site receives these, never a URL. */
+const HERO_BYTES = Buffer.from('89504e470d0a1a0a', 'hex');
+
 /**
  * The seam, faked: it records what the handler asked WordPress to do and answers with a post. No
  * test in this file reaches the network, which is the point of the transport being a token.
  */
 class FakeWordPress implements WordPressTransport {
   readonly calls: WordPressPostInput[] = [];
+  readonly mediaCalls: WordPressMediaInput[] = [];
 
   outcome: WordPressPost | Error = {
     id: 4242,
@@ -54,8 +64,13 @@ class FakeWordPress implements WordPressTransport {
     publishedAt: new Date('2026-12-05T12:00:00.000Z'),
   };
 
+  /** The attachment id a media upload answers with, or the failure it refuses with (S13c). */
+  mediaOutcome: WordPressMedia | Error = { id: 9001 };
+
   reset(): void {
     this.calls.length = 0;
+    this.mediaCalls.length = 0;
+    this.mediaOutcome = { id: 9001 };
     this.outcome = {
       id: 4242,
       slug: '',
@@ -69,6 +84,12 @@ class FakeWordPress implements WordPressTransport {
     if (this.outcome instanceof Error) throw this.outcome;
     return { ...this.outcome, slug: input.slug };
   }
+
+  async uploadMedia(input: WordPressMediaInput): Promise<WordPressMedia> {
+    this.mediaCalls.push(input);
+    if (this.mediaOutcome instanceof Error) throw this.mediaOutcome;
+    return this.mediaOutcome;
+  }
 }
 
 describe('ArticlesController — approve and the publish enqueue', () => {
@@ -78,6 +99,10 @@ describe('ArticlesController — approve and the publish enqueue', () => {
   let queue: JobQueue;
   let wordpress: FakeWordPress;
   let runner: JobRunner;
+  let assets: AssetsService;
+
+  /** The storage seam, faked: the hero bytes live in memory and are read back through `get` (S13d). */
+  const storage = new FakeAssetStorage();
 
   let owner: { id: string; email: string };
   let foreign: { id: string; email: string };
@@ -92,6 +117,8 @@ describe('ArticlesController — approve and the publish enqueue', () => {
   let pushSite: string;
   /** Connected, with `wpDefaults.defaultStatus = 'draft'`: the push lands but must not go live. */
   let draftSite: string;
+  /** Connected, with `wpDefaults.featuredImage = false`: the site manages its own images (S13a). */
+  let noHeroSite: string;
   /** Connected on record, disconnected by the time the job runs. */
   let staleSite: string;
 
@@ -131,6 +158,18 @@ describe('ArticlesController — approve and the publish enqueue', () => {
       },
     });
 
+  const makeHero = (websiteId: string, alt = 'Faro al atardecer') =>
+    assets.create({
+      websiteId,
+      kind: AssetKind.HERO,
+      bytes: HERO_BYTES,
+      mimeType: 'image/png',
+      alt,
+    });
+
+  const giveHero = (articleId: string, assetId: string) =>
+    prisma.article.update({ where: { id: articleId }, data: { heroAssetId: assetId } });
+
   beforeAll(async () => {
     wordpress = new FakeWordPress();
 
@@ -139,6 +178,8 @@ describe('ArticlesController — approve and the publish enqueue', () => {
     })
       .overrideProvider(WORDPRESS_TRANSPORT)
       .useValue(wordpress)
+      .overrideProvider(ASSET_STORAGE)
+      .useValue(storage)
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -152,6 +193,7 @@ describe('ArticlesController — approve and the publish enqueue', () => {
     prisma = app.get(PrismaService);
     jwt = app.get(JwtService);
     queue = app.get<JobQueue>(JOB_QUEUE);
+    assets = app.get(AssetsService);
     // `pollMs: 0`: no timer, one drain per assertion, same claim and same terminal-failure rule.
     runner = new JobRunner(queue, prisma, app.get<JobHandler[]>(JOB_HANDLERS), { pollMs: 0 });
 
@@ -197,6 +239,7 @@ describe('ArticlesController — approve and the publish enqueue', () => {
     unconnectedSite = await makeSite(account.id, 'sinintegrar');
     pushSite = await makeSite(account.id, 'push');
     draftSite = await makeSite(account.id, 'borrador');
+    noHeroSite = await makeSite(account.id, 'sinimagen');
     staleSite = await makeSite(account.id, 'desconectado');
     foreignSite = await makeSite(foreignAccount.id, 'ajeno');
 
@@ -223,6 +266,10 @@ describe('ArticlesController — approve and the publish enqueue', () => {
       url: `pub-draft-${stamp}.cl`,
       wpDefaults: { defaultStatus: 'draft' },
     });
+    await connect(noHeroSite, {
+      url: `pub-nohero-${stamp}.cl`,
+      wpDefaults: { featuredImage: false },
+    });
     await connect(staleSite, { url: `pub-stale-${stamp}.cl` });
 
     draftArticle = (await makeArticle(site, ArticleStatus.PENDING_REVIEW, `draft-${stamp}`)).id;
@@ -234,7 +281,9 @@ describe('ArticlesController — approve and the publish enqueue', () => {
   afterAll(async () => {
     await prisma.website.deleteMany({
       where: {
-        id: { in: [site, unconnectedSite, pushSite, draftSite, staleSite, foreignSite] },
+        id: {
+          in: [site, unconnectedSite, pushSite, draftSite, noHeroSite, staleSite, foreignSite],
+        },
       },
     });
     await prisma.user.deleteMany({ where: { email: { endsWith: TAG } } });
@@ -384,7 +433,7 @@ describe('ArticlesController — approve and the publish enqueue', () => {
       await prisma.job.deleteMany({
         where: {
           websiteId: {
-            in: [site, unconnectedSite, pushSite, draftSite, staleSite, foreignSite],
+            in: [site, unconnectedSite, pushSite, draftSite, noHeroSite, staleSite, foreignSite],
           },
         },
       });
@@ -392,7 +441,7 @@ describe('ArticlesController — approve and the publish enqueue', () => {
       await prisma.activityLog.deleteMany({
         where: {
           websiteId: {
-            in: [site, unconnectedSite, pushSite, draftSite, staleSite, foreignSite],
+            in: [site, unconnectedSite, pushSite, draftSite, noHeroSite, staleSite, foreignSite],
           },
         },
       });
@@ -549,6 +598,147 @@ describe('ArticlesController — approve and the publish enqueue', () => {
       const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
       expect(stored.status).toBe(ArticleStatus.APPROVED);
       expect(stored.wpPostId).toBeNull();
+    });
+
+    it('S13a uploads the hero to the media library and sends it as the featured image', async () => {
+      const hero = await makeHero(pushSite);
+      const article = await makeArticle(pushSite, ArticleStatus.APPROVED, `heroe-${stamp}`);
+      await giveHero(article.id, hero.id);
+
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+
+      const { processed } = await runner.drain();
+      expect(processed).toBe(1);
+
+      // One upload, of the bytes our storage holds, named after the article — never a hotlinked URL.
+      expect(wordpress.mediaCalls).toHaveLength(1);
+      expect(wordpress.mediaCalls[0]).toMatchObject({
+        credentials: {
+          siteUrl: `pub-push-${stamp}.cl`,
+          username: 'api-user',
+          appPassword: 'api-pass',
+        },
+        contentType: 'image/png',
+        filename: `${article.slug}.png`,
+      });
+      expect(wordpress.mediaCalls[0]?.bytes.equals(HERO_BYTES)).toBe(true);
+
+      // The post carries the attachment id WordPress answered with, and it went out once.
+      expect(wordpress.calls).toHaveLength(1);
+      expect(wordpress.calls[0]?.featuredMedia).toBe(9001);
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.status).toBe(ArticleStatus.PUBLISHED);
+      expect(stored.heroMediaId).toBe(9001);
+      expect(stored.heroMediaAssetId).toBe(hero.id);
+
+      const feed = await prisma.activityLog.findFirst({
+        where: { websiteId: pushSite, kind: 'ARTICLE_PUBLISHED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(feed?.payload).toMatchObject({ heroMedia: { ok: true, mediaId: 9001 } });
+    });
+
+    it('S13b republishing the same hero reuses the media item instead of uploading a second copy', async () => {
+      const hero = await makeHero(pushSite);
+      const article = await makeArticle(pushSite, ArticleStatus.APPROVED, `reuso-${stamp}`);
+      await giveHero(article.id, hero.id);
+
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+      await runner.drain();
+
+      // The editor's save, which is what makes a republish new work (the key hashes the content).
+      const edited = '<p>Cuerpo editado después de la primera publicación.</p>';
+      await prisma.article.update({ where: { id: article.id }, data: { bodyHtml: edited } });
+
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+      await runner.drain();
+
+      // Two posts of the same article, but still one media item in the customer's library.
+      expect(wordpress.calls).toHaveLength(2);
+      expect(wordpress.calls[1]).toMatchObject({ contentHtml: edited, featuredMedia: 9001 });
+      expect(wordpress.mediaCalls).toHaveLength(1);
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.heroMediaId).toBe(9001);
+      expect(stored.heroMediaAssetId).toBe(hero.id);
+    });
+
+    it('S13a does no media work when the site turned the featured image off', async () => {
+      const hero = await makeHero(noHeroSite);
+      const article = await makeArticle(noHeroSite, ArticleStatus.APPROVED, `sinimagen-${stamp}`);
+      await giveHero(article.id, hero.id);
+
+      await request(app.getHttpServer())
+        .post(url(noHeroSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+
+      const { processed } = await runner.drain();
+      expect(processed).toBe(1);
+
+      expect(wordpress.mediaCalls).toHaveLength(0);
+      expect(wordpress.calls).toHaveLength(1);
+      expect(wordpress.calls[0]?.featuredMedia).toBeUndefined();
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.status).toBe(ArticleStatus.PUBLISHED);
+      expect(stored.heroMediaId).toBeNull();
+      expect(stored.heroMediaAssetId).toBeNull();
+
+      // The step never ran, so the feed says nothing about an image instead of claiming a failure.
+      const feed = await prisma.activityLog.findFirst({
+        where: { websiteId: noHeroSite, kind: 'ARTICLE_PUBLISHED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(feed?.payload).toMatchObject({ heroMedia: null });
+    });
+
+    it('S13c publishes the post anyway when the upload fails, and names the reason in the feed', async () => {
+      wordpress.mediaOutcome = new WordPressError(
+        'wp_rejected',
+        'wordpress rejected the request (HTTP 400)',
+        400,
+      );
+
+      const hero = await makeHero(pushSite);
+      const article = await makeArticle(pushSite, ArticleStatus.APPROVED, `sinheroe-${stamp}`);
+      await giveHero(article.id, hero.id);
+
+      await request(app.getHttpServer())
+        .post(url(pushSite, article.id, 'publish'))
+        .set('Authorization', bearer(owner))
+        .expect(202);
+
+      // An image is not worth an unpublished article: the job succeeds without one.
+      const { processed, failed } = await runner.drain();
+      expect(processed).toBe(1);
+      expect(failed).toBe(0);
+
+      expect(wordpress.mediaCalls).toHaveLength(1);
+      expect(wordpress.calls).toHaveLength(1);
+      expect(wordpress.calls[0]?.featuredMedia).toBeUndefined();
+
+      const stored = await prisma.article.findUniqueOrThrow({ where: { id: article.id } });
+      expect(stored.status).toBe(ArticleStatus.PUBLISHED);
+      expect(stored.wpPostId).toBe(4242);
+      expect(stored.heroMediaId).toBeNull();
+
+      // …and the failure is not silent: a retry can still upload, because nothing was recorded.
+      const feed = await prisma.activityLog.findFirst({
+        where: { websiteId: pushSite, kind: 'ARTICLE_PUBLISHED' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(feed?.payload).toMatchObject({ heroMedia: { ok: false, code: 'wp_rejected' } });
     });
   });
 });

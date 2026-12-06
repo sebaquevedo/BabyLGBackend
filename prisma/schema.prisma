@@ -309,6 +309,9 @@ model Asset {
   websiteId String
   kind      AssetKind
   url       String
+  // Where the object actually lives in the bucket. `url` is what a dashboard loads; this is what
+  // lets the publisher read the bytes back (WordPress media uploads them, it never hotlinks).
+  storageKey String?
   alt       String?
   source    String    @default("generated")
   meta      Json?
@@ -401,6 +404,10 @@ model Article {
   approvedAt      DateTime?
   wpPostId        Int?
   publishedAt     DateTime?
+  // The media item this article's hero became on the site, and which asset it was made from:
+  // republishing reuses the same item, and only a new hero (a regenerate) uploads again.
+  heroMediaId      Int?
+  heroMediaAssetId String?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 

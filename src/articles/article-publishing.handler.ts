@@ -7,6 +7,8 @@ import {
   type Job,
 } from '../prisma/generated/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { AssetsService } from '../assets/assets.service.js';
+import { extensionFor } from '../assets/asset-storage.js';
 import { decryptCredentials } from '../integrations/crypto.js';
 import type { WpDefaults } from '../websites/publishing.dto.js';
 import type { JobHandler } from '../jobs/job-runner.service.js';
@@ -53,10 +55,15 @@ export class PublishingError extends Error {
  * **after** WordPress answered, which is what keeps `wpPostId` honest: a push that never happened
  * cannot leave the row claiming a post id.
  *
- * `wpDefaults` that need a lookup on the site (category, tags, author, the featured image) are not
- * sent: they are stored as names and our hero would need a `/media` upload first. Sending a name
- * where WordPress expects a term id would make every publish fail with a 400, and staying silent
- * about it in the code would be worse — it is recorded as an open consequence in the feature doc.
+ * `wpDefaults` that need a lookup on the site (category, tags, author) are still not sent: they are
+ * stored as names while core wants term ids, and sending a name would make every publish fail with a
+ * 400. The featured image *is* sent, because it needs no name lookup: the hero is uploaded to the
+ * site's media library first (S13a) and the id it answers with travels as `featured_media`.
+ *
+ * The hero upload is deliberately **not** allowed to cost the article (S13c): a failure to read the
+ * bytes or to upload them pushes the post without a featured image and records
+ * `heroMedia: { ok: false, code }` in the `ARTICLE_PUBLISHED` payload, so the owner sees the truth in
+ * the feed instead of a published article mutely missing its image.
  */
 @Injectable()
 export class ArticlePublishingHandler implements JobHandler {
@@ -65,6 +72,7 @@ export class ArticlePublishingHandler implements JobHandler {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(WORDPRESS_TRANSPORT) private readonly wordpress: WordPressTransport,
+    private readonly assets: AssetsService,
   ) {}
 
   async handle(job: Job): Promise<void> {
@@ -82,6 +90,9 @@ export class ArticlePublishingHandler implements JobHandler {
         model: true,
         promptVersion: true,
         approvedById: true,
+        heroAssetId: true,
+        heroMediaId: true,
+        heroMediaAssetId: true,
         _count: { select: { revisions: true } },
       },
     });
@@ -102,6 +113,10 @@ export class ArticlePublishingHandler implements JobHandler {
 
     const target = await this.pushTarget(job.websiteId);
 
+    // S13: the hero becomes the site's featured image, uploaded once per hero and never inlined.
+    const hero = await this.featuredImage(article, target.credentials, target.featuredImage);
+    const mediaId = hero !== null && 'mediaId' in hero ? hero.mediaId : undefined;
+
     let post;
     try {
       post = await this.wordpress.upsertPost({
@@ -111,6 +126,7 @@ export class ArticlePublishingHandler implements JobHandler {
         contentHtml: article.bodyHtml,
         excerpt: article.metaDescription,
         status: target.status,
+        ...(mediaId === undefined ? {} : { featuredMedia: mediaId }),
         timeoutMs: wordpressTimeoutMs(),
       });
     } catch (error) {
@@ -155,6 +171,14 @@ export class ArticlePublishingHandler implements JobHandler {
           // `null` on the `autoPublish` path, which is exactly what the Overview's provenance
           // documents for an article no human approved.
           approvedBy: await this.approver(article.approvedById),
+          // `null` when the step was skipped (no hero, or the site manages its own images);
+          // otherwise the outcome of the upload, so a missing featured image is never silent.
+          heroMedia:
+            hero === null
+              ? null
+              : 'mediaId' in hero
+                ? { ok: true, mediaId: hero.mediaId }
+                : { ok: false, code: hero.code },
         } as never,
       },
     });
@@ -168,6 +192,7 @@ export class ArticlePublishingHandler implements JobHandler {
     siteUrl: string;
     credentials: WordPressCredentials;
     status: 'publish' | 'draft';
+    featuredImage: boolean;
   }> {
     const integration = await this.prisma.integration.findUnique({
       where: { websiteId_kind: { websiteId, kind: IntegrationKind.WORDPRESS } },
@@ -200,7 +225,62 @@ export class ArticlePublishingHandler implements JobHandler {
       siteUrl,
       credentials: { siteUrl, ...credentials },
       status: wpDefaults?.defaultStatus === 'draft' ? 'draft' : 'publish',
+      // Absent means on (S13a): the hero is part of the article we generated, and `false` is the
+      // site saying it manages its own images.
+      featuredImage: wpDefaults?.featuredImage !== false,
     };
+  }
+
+  /**
+   * The article's hero as a media item on the site, or the reason there is none.
+   *
+   * Returns `null` when the step does not apply (no hero, or `wpDefaults.featuredImage === false`),
+   * `{ mediaId }` when the post can carry a featured image, and `{ code }` when it cannot — which the
+   * caller records and then publishes anyway.
+   *
+   * The reuse rule is the one that protects the customer's library (S13b): `heroMediaAssetId` says
+   * *which* asset the stored media item was made from, so a republish of the same hero costs nothing
+   * while a regenerate (a new asset) uploads once more. The id is persisted before the post is
+   * pushed, because an upload that reached the site must not be repeated by a retry.
+   */
+  private async featuredImage(
+    article: {
+      id: string;
+      slug: string;
+      heroAssetId: string | null;
+      heroMediaId: number | null;
+      heroMediaAssetId: string | null;
+    },
+    credentials: WordPressCredentials,
+    enabled: boolean,
+  ): Promise<{ mediaId: number } | { code: string } | null> {
+    const assetId = article.heroAssetId;
+    if (!enabled || assetId === null) return null;
+    if (article.heroMediaId !== null && article.heroMediaAssetId === assetId) {
+      return { mediaId: article.heroMediaId };
+    }
+
+    try {
+      const stored = await this.assets.read(assetId);
+      const media = await this.wordpress.uploadMedia({
+        credentials,
+        bytes: stored.bytes,
+        contentType: stored.contentType,
+        filename: `${article.slug}.${extensionFor(stored.contentType)}`,
+        timeoutMs: wordpressTimeoutMs(),
+      });
+
+      await this.prisma.article.update({
+        where: { id: article.id },
+        data: { heroMediaId: media.id, heroMediaAssetId: assetId },
+      });
+
+      return { mediaId: media.id };
+    } catch (error) {
+      // Both seams fail typed (`asset_storage_failed`, `wp_*`); anything else is still a failure the
+      // feed has to name rather than a crash that would cost the article. S13c.
+      return { code: failureCode(error) };
+    }
   }
 
   /**
@@ -256,4 +336,10 @@ export class ArticlePublishingHandler implements JobHandler {
     }
     return value;
   }
+}
+
+/** The code a failed hero step is recorded under; only the seams' own codes mean anything to a reader. */
+function failureCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code !== '' ? code : 'featured_image_failed';
 }

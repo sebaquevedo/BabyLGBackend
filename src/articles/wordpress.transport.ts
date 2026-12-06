@@ -28,6 +28,11 @@ export interface WordPressPostInput {
   excerpt: string | null;
   /** `wpDefaults.defaultStatus`, or `publish` when the site set none. */
   status: 'publish' | 'draft';
+  /**
+   * The media item the hero became, sent as `featured_media` (S13a). Absent when the site turned the
+   * feature off, when the article has no hero, or when the upload failed — never `null` sent to core.
+   */
+  featuredMedia?: number;
   timeoutMs: number;
 }
 
@@ -45,6 +50,20 @@ export type WordPressFailureCode =
   | 'wp_unreachable'
   | 'wp_timeout'
   | 'wp_rejected';
+
+/** What a media upload needs: the bytes themselves, never a URL (S13d). */
+export interface WordPressMediaInput {
+  credentials: WordPressCredentials;
+  bytes: Buffer;
+  contentType: string;
+  /** `<article slug>.<ext>`, so the site's library shows a readable name instead of a hash. */
+  filename: string;
+  timeoutMs: number;
+}
+
+export interface WordPressMedia {
+  id: number;
+}
 
 /**
  * A refusal the activity feed can name without leaking anything: `message` carries the HTTP status
@@ -67,6 +86,12 @@ export const WORDPRESS_TRANSPORT = 'WORDPRESS_TRANSPORT';
 export interface WordPressTransport {
   /** Create the post, or update the one WordPress already has under this slug. */
   upsertPost(input: WordPressPostInput): Promise<WordPressPost>;
+  /**
+   * Put the hero in the site's media library (`POST /wp/v2/media`) and return the attachment id the
+   * post's `featured_media` points at (S13a): the reference sets the hero as the featured image and
+   * never hotlinks, and a private bucket could not be hotlinked anyway.
+   */
+  uploadMedia(input: WordPressMediaInput): Promise<WordPressMedia>;
 }
 
 /**
@@ -106,6 +131,8 @@ export class FetchWordPressTransport implements WordPressTransport {
       content: input.contentHtml,
       ...(input.excerpt !== null && input.excerpt !== '' ? { excerpt: input.excerpt } : {}),
       status: input.status,
+      // Only when there is one: `featured_media: null` would ask core for a non-existent attachment.
+      ...(input.featuredMedia === undefined ? {} : { featured_media: input.featuredMedia }),
     };
 
     const raw =
@@ -114,6 +141,51 @@ export class FetchWordPressTransport implements WordPressTransport {
         : await this.send(`${base}/${existingId}`, 'POST', body, authorization, input.timeoutMs);
 
     return toPost(raw);
+  }
+
+  /**
+   * The hero as a media item. Multipart would be the "common" form, but core accepts the raw body
+   * with its own `Content-Type` and a `Content-Disposition` filename, which keeps the request one
+   * body and one failure mode; the bytes come from our storage, never from the site (S13d).
+   */
+  async uploadMedia(input: WordPressMediaInput): Promise<WordPressMedia> {
+    const base = `${await this.restBase(input.credentials.siteUrl, input.timeoutMs)}/media`;
+    const authorization = `Basic ${Buffer.from(
+      `${input.credentials.username}:${input.credentials.appPassword}`,
+    ).toString('base64')}`;
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(base, {
+        method: 'POST',
+        headers: {
+          Authorization: authorization,
+          'Content-Type': input.contentType,
+          'Content-Disposition': `attachment; filename="${input.filename}"`,
+          Accept: 'application/json',
+        },
+        // `Buffer` is an `ArrayBufferView` but not a `BodyInit` the way the DOM types want it; a
+        // plain `Uint8Array` over the same bytes is, without changing what core receives.
+        body: new Uint8Array(input.bytes),
+        signal: AbortSignal.timeout(input.timeoutMs),
+      });
+    } catch (error) {
+      throw networkError(error, input.timeoutMs);
+    }
+
+    this.ensureAccepted(response);
+
+    let raw: unknown;
+    try {
+      raw = (await response.json()) as unknown;
+    } catch {
+      throw new WordPressError('wp_rejected', 'wordpress answered the media upload with no JSON');
+    }
+    const id = (raw as { id?: unknown } | null)?.id;
+    if (typeof id !== 'number') {
+      throw new WordPressError('wp_rejected', 'wordpress answered a media upload with no numeric id');
+    }
+    return { id };
   }
 
   /**
@@ -176,6 +248,17 @@ export class FetchWordPressTransport implements WordPressTransport {
       throw networkError(error, timeoutMs);
     }
 
+    this.ensureAccepted(response);
+
+    try {
+      return (await response.json()) as unknown;
+    } catch {
+      throw new WordPressError('wp_rejected', 'wordpress answered with a body that is not JSON');
+    }
+  }
+
+  /** The same two codes for every call: 401/403 is the credential, any other non-2xx is a refusal. */
+  private ensureAccepted(response: Response): void {
     if (response.status === 401 || response.status === 403) {
       throw new WordPressError(
         'wp_auth_failed',
@@ -189,12 +272,6 @@ export class FetchWordPressTransport implements WordPressTransport {
         `wordpress rejected the request (HTTP ${response.status})`,
         response.status,
       );
-    }
-
-    try {
-      return (await response.json()) as unknown;
-    } catch {
-      throw new WordPressError('wp_rejected', 'wordpress answered with a body that is not JSON');
     }
   }
 }

@@ -110,6 +110,15 @@ class RecordingWordPress implements WordPressTransport {
       publishedAt: input.status === 'publish' ? new Date('2026-12-05T12:00:00.000Z') : null,
     };
   }
+
+  /**
+   * Not part of this spec: it exercises the writing pipeline, and a hero only reaches the site in
+   * `article-publishing.spec.ts`. Throwing (instead of answering an id) keeps the double honest if a
+   * path ever starts uploading here, rather than letting a publish claim a media item nobody made.
+   */
+  uploadMedia(): Promise<never> {
+    throw new Error('RecordingWordPress does not upload media; see article-publishing.spec.ts');
+  }
 }
 
 describe('POST /plan/:itemId/generate — the writing pipeline of one website', () => {

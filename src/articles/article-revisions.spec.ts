@@ -58,6 +58,11 @@ class NoopWordPress implements WordPressTransport {
   async upsertPost(input: WordPressPostInput): Promise<WordPressPost> {
     return { id: 1, slug: input.slug, status: input.status, publishedAt: null };
   }
+
+  /** See `RecordingWordPress`: this slice never publishes, so it never uploads a hero either. */
+  uploadMedia(): Promise<never> {
+    throw new Error('NoopWordPress does not upload media; see article-publishing.spec.ts');
+  }
 }
 
 describe('ArticlesController — regenerate and revisions', () => {
