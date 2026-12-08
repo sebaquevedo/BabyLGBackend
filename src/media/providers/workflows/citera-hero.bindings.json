@@ -1,0 +1,11 @@
+{
+  "workflow": "citera-hero.json",
+  "bindings": {
+    "prompt": "6.inputs.text",
+    "negative": "7.inputs.text",
+    "width": "5.inputs.width",
+    "height": "5.inputs.height",
+    "seed": "3.inputs.seed",
+    "filenamePrefix": "9.inputs.filename_prefix"
+  }
+}
