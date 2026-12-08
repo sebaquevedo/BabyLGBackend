@@ -108,7 +108,7 @@ zero downloads, bounded latency. Branch: `feat/hero-image-quality` (stacked on `
 
 ## Delivery shape
 
-This slice is **two commits** (`0ef3ddf` behaviour + `4f57632` evidence, ~250 authored lines). The
+This slice is **two commits** (`0ef3ddf` behaviour + `d046f3b` evidence, ~250 authored lines). The
 "18 commits since main" a review tool reports include the parent branch: this feature is **stacked on
 `feat/publisher-writing`**, which owns the publisher slice and is not merged yet, so a pull request
 for this work targets that branch, never `main`.
